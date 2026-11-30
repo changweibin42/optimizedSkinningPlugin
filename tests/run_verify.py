@@ -48,6 +48,40 @@ def run_verify(tests_dir=None):
     return namespace
 
 
+def run_band(tests_dir=None):
+    """Load and run the pure-centre band verification."""
+    cand = tests_dir or os.environ.get("REDLINE_TESTS_DIR", "")
+    if not cand:
+        cand = os.path.dirname(os.path.abspath(__file__)) \
+            if globals().get("__file__") else ""
+    if cand and cand not in sys.path:
+        sys.path.insert(0, cand)
+    os.environ["REDLINE_TESTS_DIR"] = cand
+
+    path = os.path.join(cand, "verify_band_in_maya.py")
+    if not os.path.isfile(path):
+        raise IOError("not found: %s" % path)
+    with open(path, encoding="utf-8") as fh:
+        source = fh.read()
+    namespace = {"__name__": "band_verify", "__file__": path}
+    exec(compile(source, path, "exec"), namespace)
+    namespace["band_verify"]()
+    globals()["_BAND_NS"] = namespace
+    return namespace
+
+
+def stop_band():
+    """Stop the band verification's idle update."""
+    ns = globals().get("_BAND_NS")
+    if ns and "band_stop" in ns:
+        try:
+            ns["band_stop"]()
+            return
+        except Exception:
+            pass
+    stop_verify()
+
+
 def stop_verify():
     """Stop the idle update. Prefers the module's own stop function."""
     ns = globals().get("_VERIFY_NS")
