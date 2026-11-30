@@ -114,6 +114,29 @@ class RedlineShape:
         self.upper_inner = np.argmax(bind[upper_rings, 1], axis=1)
 
     # ------------------------------------------------------------------
+    def affected_rings(self, extra=2):
+        """造型实际改动到的环号。
+
+        实测（140 度，|star - p_alg5| > 1e-4）：rings 61..139 被改动，
+        即 |station| <= 4.68，是围绕 station=0 的【单一连续区】。
+
+        它由两部分叠加而成：
+          - strips 的 patch（side[START:END+1]）覆盖 |station| 1.44..4.80
+          - 中线柔化（center_fade 高斯核）把 station=0 附近也带动了，
+            实测 ring 100（station 0）有 0.05111 的位移
+
+        所以窗口就是 |station| <= END*STEP，两端各扩 extra 环。
+        """
+        st = self.station_ring
+        band = END * STEP
+        idx = np.nonzero(np.abs(st) <= band + 1e-6)[0]
+        if len(idx) == 0:
+            return idx
+        a, b = int(idx.min()), int(idx.max())
+        return np.arange(max(0, a - extra),
+                         min(len(st), b + 1 + extra))
+
+    # ------------------------------------------------------------------
     def close_crease_gap(self, points, bend):
         """肘窝内轨的一段单向外弧重建。115°–140° 逐渐启用。"""
         bind = self.bind
