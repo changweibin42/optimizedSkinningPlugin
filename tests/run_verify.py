@@ -43,11 +43,20 @@ def run_verify(tests_dir=None):
     namespace = {"__name__": "redline_verify", "__file__": path}
     exec(compile(source, path, "exec"), namespace)
     namespace["verify_local"]()
+    # keep the module so stop_verify() can reach its state
+    globals()["_VERIFY_NS"] = namespace
     return namespace
 
 
 def stop_verify():
-    """停止 idle 更新。"""
+    """Stop the idle update. Prefers the module's own stop function."""
+    ns = globals().get("_VERIFY_NS")
+    if ns and "verify_local_stop" in ns:
+        try:
+            ns["verify_local_stop"]()
+            return
+        except Exception:
+            pass
     import maya.cmds as cmds
     for job in cmds.scriptJob(listJobs=True) or []:
         if "verify_local" in job:

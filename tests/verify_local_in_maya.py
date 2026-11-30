@@ -72,6 +72,21 @@ def _build_regions(shape):
                 ring_st=ring_st)
 
 
+def verify_local_stop():
+    """Stop the idle update and leave the created meshes in place."""
+    import maya.cmds as cmds
+    state = _STATE
+    job = state.get("job", -1)
+    if job is not None and job > 0:
+        try:
+            if cmds.scriptJob(exists=job):
+                cmds.scriptJob(kill=job, force=True)
+        except Exception:
+            pass
+    _STATE.clear()
+    print("stopped")
+
+
 def verify_local():
     import json
     import os
