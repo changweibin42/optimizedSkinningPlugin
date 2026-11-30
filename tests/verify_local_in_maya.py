@@ -59,15 +59,25 @@ def verify_local():
 
     verify_local_stop()
 
-    # 造型逻辑
+    # 造型逻辑。用 exec(open(...)) 方式运行时 __file__ 不存在，
+    # 所以允许通过环境变量或已配置的 sys.path 找到 redline_shape。
+    import os
     try:
         from redline_shape import RedlineShape
     except ImportError:
-        import os
-        here = os.path.dirname(os.path.abspath(__file__)) \
-            if "__file__" in dir() else ""
+        candidates = []
+        env_dir = os.environ.get("REDLINE_TESTS_DIR", "")
+        if env_dir:
+            candidates.append(env_dir)
+        here = os.path.dirname(os.path.abspath(globals().get("__file__", ""))) \
+            if globals().get("__file__") else ""
         if here:
-            sys.path.insert(0, here)
+            candidates.append(here)
+        candidates.append(r"D:\optimizedSkinningPlugin\ocd-hinge-core-5179456\tests")
+        for cand in candidates:
+            if cand and os.path.isfile(os.path.join(cand, "redline_shape.py")):
+                sys.path.insert(0, cand)
+                break
         from redline_shape import RedlineShape
 
     with open(CASE, encoding="utf-8") as fh:
