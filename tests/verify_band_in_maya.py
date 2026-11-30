@@ -170,14 +170,17 @@ def band_verify():
     def update():
         if state["busy"] or not cmds.objExists(right):
             return
-        if cmds.getAttr(SKIN + ".algorithmType") != 5:
-            return
+        # do not require a particular algorithmType: a previous run may have
+        # left it on another value, and the solve sets what it needs itself
         bend = abs(cmds.getAttr(CHILD + ".rotateZ"))
         if state["prev"] is not None and abs(bend - state["prev"]) < 1e-9:
             return
         state["busy"] = True
         try:
-            cmds.setAttr(SKIN + ".algorithmType", 0)
+            try:
+                cmds.setAttr(SKIN + ".algorithmType", 0)
+            except Exception:
+                pass
             cmds.refresh(force=True)
             p0 = read(src)
             cmds.setAttr(SKIN + ".algorithmType", 5)
@@ -280,13 +283,30 @@ def band_verify():
                      float(min(lens)), mag[free_v].max(),
                      int(over.sum()), int(over[free_v].sum())))
         finally:
+            # leave the node on the automatic path so the next read is normal
+            try:
+                cmds.setAttr(SKIN + ".algorithmType", 5)
+                cmds.setAttr(SKIN + ".corFitOffsets", [], type="doubleArray")
+            except Exception:
+                pass
             state["busy"] = False
 
     update()
     state["job"] = cmds.scriptJob(idleEvent=update, killWithScene=True)
+    state["update"] = update
     _STATE.clear()
     _STATE.update(state)
     print("created: %s (left)  %s (right)" % (left, right))
+
+
+def band_refresh():
+    """Run one update now. Useful where idle events do not fire."""
+    upd = _STATE.get("update")
+    if upd is None:
+        print("band_verify() is not running")
+        return
+    _STATE["prev"] = None
+    upd()
 
 
 def band_stop():
