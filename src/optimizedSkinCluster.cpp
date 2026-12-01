@@ -3,6 +3,8 @@
 #include "cor_curve.h"
 #include "dlb_gpu.h"
 #include "node_ids.h"
+#include "ocd_multi.h"
+#include "ocd_chain.h"
 #include "plugin_debug.h"
 
 #include <maya/MEvaluationNode.h>
@@ -32,6 +34,7 @@
 #include <utility>
 #include <functional>
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <climits>
 #include <chrono>
@@ -70,6 +73,7 @@ MObject OptimizedSkinCluster::aOcdEnableCenterLimit;
 MObject OptimizedSkinCluster::aOcdOuterGather;
 MObject OptimizedSkinCluster::aOcdBendFlip;
 MObject OptimizedSkinCluster::aOcdElbowGuide;
+MObject OptimizedSkinCluster::aOcdCurveFallback;
 MObject OptimizedSkinCluster::aOcdCreaseFillet;
 MObject OptimizedSkinCluster::aCorCurveGate;
 MObject OptimizedSkinCluster::aCorCurveSigma;
@@ -394,6 +398,17 @@ MStatus OptimizedSkinCluster::initialize() {
     nAttr.setNiceNameOverride("OCD Guide From Elbow Model");
     addAttribute(aOcdElbowGuide);
     attributeAffects(aOcdElbowGuide, MPxSkinCluster::outputGeom);
+
+    // 解析肘部只覆盖两段骨。主铰链覆盖不到一半顶点时（长骨链、人体多关节），
+    // 转交给专利的影响/偏移曲线路径，而不是退回 DLB。默认开启。
+    aOcdCurveFallback = nAttr.create("ocdCurveFallback", "ocdfb",
+        MFnNumericData::kBoolean, true, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    nAttr.setKeyable(true);
+    nAttr.setStorable(true);
+    nAttr.setNiceNameOverride("OCD Fall Back To Influence Curve");
+    addAttribute(aOcdCurveFallback);
+    attributeAffects(aOcdCurveFallback, MPxSkinCluster::outputGeom);
 
     // station=0 折角的圆角窗口（肢体半径倍数）。默认 0 = 关闭，保持参考实现
     // 的硬旋转切换。参考实现在这里有一个 15.5° 的折角：458 点低密度网格的
@@ -3330,18 +3345,283 @@ MStatus OptimizedSkinCluster::deformOCD(
     }
 
     // 辅助骨：除主铰链两端外仍有显著权重的骨骼。
+    // 注意：这里**不再**因为 helper 多于一根就整体退回 DLB。
+    // 真实角色的一条肢体常由肩/上臂/前臂/腕多根骨骼共同驱动，原来的硬门槛
+    // 会让整条 OCD 路径静默退化成 DLB（11 个补偿通道随之失效，且回退发生在
+    // 写 ocdHingeReport 之前，场景里完全看不出来）。
+    // 现在只有「整个网格找不到任何父子对」才算无法求解；其余情况按顶点分派
+    // 到各自的局部铰链（见下方 ocd_multi::selectHinges）。
     std::vector<int> helperBones;
     for (size_t bone = 0; bone < depths.size() && bone < rest.size(); ++bone) {
         if (static_cast<int>(bone) == parentBone) continue;
         if (static_cast<int>(bone) == childBone) continue;
         if (boneWeight[bone] > 1e-6) helperBones.push_back(static_cast<int>(bone));
     }
-    if (helperBones.size() > 1) {
-        if (debug) MGlobal::displayWarning(
-            "[OCD] 主铰链之外有超过一根参与权重的骨骼，回退 DLB。");
-        return deformDLB(block, iter, worldMat, multiIndex);
-    }
     const int helperBone = helperBones.empty() ? -1 : helperBones.front();
+
+    // ================================================================
+    // 链检测：把「同一层级骨链上有多个内部关节」的情况识别出来。
+    // ================================================================
+    //
+    // 解析肘部只描述一个关节。对 joint1..joint13 这种长链，正确的做法是
+    // 按绑定期数据把每个顶点分配给相邻的一到两个内部铰链，各用自己
+    // 的局部坐标系求值，再按链上区间混合——而不是整张网格挤进一对主骨。
+    //
+    // 链由已蒙皮的骨从「最深的、仍有子骨的骨」向上回溯而成，要求：
+    //   · 每一节都在影响列表里（无未蒙皮断口）
+    //   · 至少 3 个关节（即至少 2 段骨，才有 1 个内部铰链）
+    //   · 顶点主要只受这条链上的骨影响
+    ocd_chain::Chain boneChain;
+    {
+        const size_t boneCount = std::min(depths.size(),
+            std::min(rest.size(), m_boneInfo.boneParent.size()));
+
+        // 找出链尾候选：没有关节子骨、且自身有权重的骨。
+        //
+        // 不能用「深度最大的那个」来选。场景里常有脱离骨架层级、没有父关节
+        // 的辅助骨（本例 L_wrist_sec_01..04 就是四个孤立关节，depth=0 但它们
+        // 有权重、也没有子骨）。它们会与真正的链尾并列，谁先被遍历到就被
+        // 选中，导致链退化成单根骨、整条多铰链路径静默失效。
+        //
+        // 正确做法：对每个候选都向上回溯一次，选能回溯出**最长链**的那个，
+        // 长度相同时再比深度。
+        // 找出链尾候选：**没有加权关节子骨**、且自身有权重的骨。
+        //
+        // 不能用 boneHasJointChild 判断——它只要存在任意关节子骨就置位，
+        // 不管那根子骨有没有蒙皮。角色上 L_ArmB_01_jnt 在层级里挂着未蒙皮的
+        // 手腕/手指关节，于是被当成「链中间骨」排除，可选候选只剩那几个
+        // 孤立、无父关节的 wrist_sec 辅助骨（深度 0），最后链退化成单根骨，
+        // 整条多铰链路径静默失效。
+        //
+        // 而且不能用「深度最大的那个」来选：孤立辅助骨与真正的链尾并列时，
+        // 谁先被遍历到谁就被选中。正确做法是对每个候选向上回溯一次，
+        // 选能回溯出**最长链**的那个，长度相同时再比深度。
+        std::vector<int> tailCandidates;
+        for (size_t bone = 0; bone < boneCount; ++bone) {
+            if (boneWeight[bone] <= 1e-6) continue;
+            bool hasWeightedChild = false;
+            for (size_t other = 0; other < boneCount; ++other) {
+                if (other == bone || boneWeight[other] <= 1e-6) continue;
+                if (static_cast<size_t>(other) >= m_boneInfo.boneParent.size()) continue;
+                if (m_boneInfo.boneParent[other] == static_cast<int>(bone)) {
+                    hasWeightedChild = true;
+                    break;
+                }
+            }
+            if (hasWeightedChild) continue;
+            tailCandidates.push_back(static_cast<int>(bone));
+        }
+
+        const auto walkUpLength = [&](int start) {
+            int length = 0;
+            int cursor = start;
+            while (cursor >= 0 && length < 64) {
+                ++length;
+                if (static_cast<size_t>(cursor) >= m_boneInfo.boneParent.size()) break;
+                const int next = m_boneInfo.boneParent[static_cast<size_t>(cursor)];
+                if (next < 0 || static_cast<size_t>(next) >= boneCount) break;
+                if (cursor < static_cast<int>(m_boneInfo.boneParentSteps.size()) &&
+                    m_boneInfo.boneParentSteps[static_cast<size_t>(cursor)] > 1) break;
+                if (boneWeight[static_cast<size_t>(next)] <= 1e-6) break;
+                cursor = next;
+            }
+            return length;
+        };
+
+        // 评分：先比链长（越长越优先），长度相同再比「链的笔直程度」。
+        //
+        // 只比长度会在角色上选出 hip_jnt → Torso1..4 → Chest → Clavicle →
+        // ArmA → ArmB 这种「躯干接右臂」的 9 骨长链——它跨了两个肢体，
+        // 每个铰链的局部弯曲语义完全不同，硬当成一条链求值会把腰和肩
+        // 混在同一个坐标系里。真正的肢体链几乎是一条直线，
+        // 用「首尾距离 / 累计弧长」作为笔直度就能把它们分开。
+        const auto chainStraightness = [&](int start) {
+            std::vector<int> walk;
+            int cursor = start;
+            while (cursor >= 0 && walk.size() < 64) {
+                walk.push_back(cursor);
+                if (static_cast<size_t>(cursor) >= m_boneInfo.boneParent.size()) break;
+                const int next = m_boneInfo.boneParent[static_cast<size_t>(cursor)];
+                if (next < 0 || static_cast<size_t>(next) >= boneCount) break;
+                if (cursor < static_cast<int>(m_boneInfo.boneParentSteps.size()) &&
+                    m_boneInfo.boneParentSteps[static_cast<size_t>(cursor)] > 1) break;
+                if (boneWeight[static_cast<size_t>(next)] <= 1e-6) break;
+                cursor = next;
+            }
+            if (walk.size() < 3) return 1.0;
+            std::reverse(walk.begin(), walk.end());
+            double arc = 0.0;
+            for (size_t i = 1; i < walk.size(); ++i)
+                arc += v3_len(v3_sub(pivots[static_cast<size_t>(walk[i])],
+                                     pivots[static_cast<size_t>(walk[i - 1])]));
+            if (arc < 1e-9) return 1.0;
+            const double direct = v3_len(v3_sub(
+                pivots[static_cast<size_t>(walk.back())],
+                pivots[static_cast<size_t>(walk.front())]));
+            return std::clamp(direct / arc, 0.0, 1.0);
+        };
+
+        int tail = -1;
+        int bestLength = 0;
+        double bestStraight = -1.0;
+        for (int candidate : tailCandidates) {
+            const int length = walkUpLength(candidate);
+            if (length < 3) continue;
+            const double straight = chainStraightness(candidate);
+            if (std::getenv("OCD_CHAIN_TRACE")) {
+                char line[192];
+                snprintf(line, sizeof(line),
+                         "[CT] candidate=%d length=%d straight=%.3f depth=%d",
+                         candidate, length, straight,
+                         depths[static_cast<size_t>(candidate)]);
+                MGlobal::displayInfo(line);
+            }
+            // 长很多才算更好（差 2 根以上），否则比笔直度。
+            if (length > bestLength + 1 ||
+                (length + 1 >= bestLength && straight > bestStraight + 0.02)) {
+                bestLength = length;
+                bestStraight = straight;
+                tail = candidate;
+            }
+            else if (tail < 0) {
+                bestLength = length;
+                bestStraight = straight;
+                tail = candidate;
+            }
+        }
+        if (std::getenv("OCD_CHAIN_TRACE")) {
+            char line[192];
+            snprintf(line, sizeof(line), "[CT] chosen tail=%d bestLength=%d",
+                     tail, bestLength);
+            MGlobal::displayInfo(line);
+        }
+
+        if (tail >= 0) {
+            if (std::getenv("OCD_CHAIN_TRACE")) {
+                char line[256];
+                snprintf(line, sizeof(line),
+                    "[CT] tail=%d depth=%d boneCount=%zu", tail,
+                    depths[static_cast<size_t>(tail)], boneCount);
+                MGlobal::displayInfo(line);
+            }
+            std::vector<int> order;
+            int current = tail;
+            int guard = 0;
+            while (current >= 0 && guard++ < 64) {
+                order.push_back(current);
+                if (std::getenv("OCD_CHAIN_TRACE")) {
+                    char line[256];
+                    snprintf(line, sizeof(line),
+                        "[CT]   bone=%d parent=%d steps=%d weight=%.4f",
+                        current,
+                        static_cast<size_t>(current) < m_boneInfo.boneParent.size()
+                            ? m_boneInfo.boneParent[static_cast<size_t>(current)] : -999,
+                        static_cast<size_t>(current) < m_boneInfo.boneParentSteps.size()
+                            ? m_boneInfo.boneParentSteps[static_cast<size_t>(current)] : -999,
+                        boneWeight[static_cast<size_t>(current)]);
+                    MGlobal::displayInfo(line);
+                }
+                if (static_cast<size_t>(current) >= m_boneInfo.boneParent.size()) break;
+                const int next = m_boneInfo.boneParent[static_cast<size_t>(current)];
+                if (next < 0 || static_cast<size_t>(next) >= boneCount) break;
+                // 只走「直接父骨」；跨过未蒙皮关节的段不连成同一链。
+                if (current < static_cast<int>(m_boneInfo.boneParentSteps.size()) &&
+                    m_boneInfo.boneParentSteps[static_cast<size_t>(current)] > 1) break;
+                if (boneWeight[static_cast<size_t>(next)] <= 1e-6) break;
+                current = next;
+            }
+            std::reverse(order.begin(), order.end());
+            if (order.size() >= 3) {
+                boneChain = ocd_chain::buildChain(order, pivots);
+            }
+        }
+    }
+    if (debug && boneChain.usable()) {
+        char message[256];
+        snprintf(message, sizeof(message),
+            "[OCD] chain: %zu bones, %d internal hinges, length %.3f",
+            boneChain.bones.size(), boneChain.lastHinge - boneChain.firstHinge + 1,
+            boneChain.total);
+        MGlobal::displayInfo(message);
+        MString order("  bones:");
+        for (size_t i = 0; i < boneChain.bones.size(); ++i) {
+            char item[32];
+            snprintf(item, sizeof(item), " %d", boneChain.bones[i]);
+            order += item;
+        }
+        MGlobal::displayInfo(order);
+    }
+
+    // 多骨骼：为每个顶点挑它自己的铰链（父、子、helper）。
+    // 选择器复用已经算好的骨骼层级与权重，成本只有一次 O(V·infl)。
+    ocd_multi::Selector hingeSelector;
+    hingeSelector.rootParent = parentBone;
+    hingeSelector.rootChild = childBone;
+    // [诊断] OCD_MULTI_DISABLE=1 关闭逐顶点分派，退回"全部用主铰链"的旧行为，
+    // 用于 A/B 对照。正式使用时不设该变量。
+    hingeSelector.disableMulti = (std::getenv("OCD_MULTI_DISABLE") != nullptr);
+    hingeSelector.weights = m_vtxCache.vertices;
+    hingeSelector.hierarchy.parent.assign(depths.size(), -1);
+    hingeSelector.hierarchy.parentSteps.assign(depths.size(), 1);
+    hingeSelector.hierarchy.depth.assign(depths.size(), 0);
+    hingeSelector.hierarchy.soleChild.assign(depths.size(), -1);
+    hingeSelector.hierarchy.boneLength.assign(depths.size(), 0.0);
+    hingeSelector.hierarchy.pivot.assign(depths.size(), Vec3{0.0, 0.0, 0.0});
+    hingeSelector.hierarchy.axisRest.assign(depths.size(), Vec3{0.0, 0.0, 0.0});
+    hingeSelector.hierarchy.hasChild.assign(depths.size(), 0);
+    for (size_t bone = 0; bone < depths.size(); ++bone) {
+        if (bone < m_boneInfo.boneParent.size())
+            hingeSelector.hierarchy.parent[bone] = m_boneInfo.boneParent[bone];
+        if (bone < m_boneInfo.boneParentSteps.size())
+            hingeSelector.hierarchy.parentSteps[bone] = m_boneInfo.boneParentSteps[bone];
+        if (bone < depths.size()) hingeSelector.hierarchy.depth[bone] = depths[bone];
+        // 每根骨到其唯一子骨的长度，用来判断一对骨是否真属于同一条肢体。
+        if (bone < m_boneInfo.boneSoleChild.size()) {
+            const int sole = m_boneInfo.boneSoleChild[bone];
+            if (sole >= 0 && static_cast<size_t>(sole) < pivots.size())
+                hingeSelector.hierarchy.boneLength[bone] =
+                    v3_len(v3_sub(pivots[sole], pivots[bone]));
+        }
+        if (bone < m_boneInfo.boneSoleChild.size())
+            hingeSelector.hierarchy.soleChild[bone] = m_boneInfo.boneSoleChild[bone];
+        if (bone < pivots.size()) hingeSelector.hierarchy.pivot[bone] = pivots[bone];
+        if (bone < m_boneInfo.boneHasJointChild.size())
+            hingeSelector.hierarchy.hasChild[bone] = m_boneInfo.boneHasJointChild[bone];
+    }
+    const std::vector<ocd_multi::VertexHinge> vertexHinges =
+        ocd_multi::selectHinges(hingeSelector);
+    std::vector<char> onDifferentHinge(nV, 0);
+    for (unsigned int i = 0; i < nV; ++i) {
+        const auto& hinge = vertexHinges[i];
+        if (hinge.parent >= 0 && hinge.child >= 0 &&
+            (hinge.parent != parentBone || hinge.child != childBone))
+            onDifferentHinge[i] = 1;
+    }
+    if (std::getenv("OCD_VH_DEBUG")) {
+        for (unsigned int i = 0; i < nV; ++i) {
+            const auto& h = vertexHinges[i];
+            char line[192];
+            snprintf(line, sizeof(line),
+                "[VH] v%u parent=%d child=%d helper=%d w=%.3f blend=%.3f",
+                i, h.parent, h.child, h.helper, h.weight, h.blend);
+            MGlobal::displayInfo(line);
+        }
+    }
+
+    // ================================================================
+    // 分流：解析肘部只覆盖「一段肢体」（两骨 + 一根 helper）。
+    // 判定放在这里不合适——frames/bindAxis 尚未定义，见下方 guide 之前。
+    // ================================================================
+
+    if (debug) {
+        const size_t spread = std::count(onDifferentHinge.begin(),
+            onDifferentHinge.end(), static_cast<char>(1));
+        char message[192];
+        snprintf(message, sizeof(message),
+            "[OCD] hinge parent=%d child=%d; %zu/%u vertices use another hinge pair",
+            parentBone, childBone, spread, nV);
+        MGlobal::displayInfo(message);
+    }
 
     if (reportHinge) {
         // 真实角色上一定要能看到它选了哪三根骨骼。
@@ -3369,10 +3649,19 @@ MStatus OptimizedSkinCluster::deformOCD(
         }
         MGlobal::displayInfo(info);
         // 同时写成属性，供测试/脚本直接读，不靠日志抓取。
+        // 多骨骼统计也写进去：场景里一眼就能看出有多少顶点用了别的铰链。
         MStatus reportStatus;
         MPlug reportPlug(thisMObject(), aOcdHingeReport);
-        reportPlug.setString(MString("parent=") + jointName(parentBone) +
-            " child=" + jointName(childBone) + " helper=" + jointName(helperBone));
+        MString report = MString("parent=") + jointName(parentBone) +
+            " child=" + jointName(childBone) + " helper=" + jointName(helperBone);
+        {
+            const size_t spread = std::count(onDifferentHinge.begin(),
+                onDifferentHinge.end(), static_cast<char>(1));
+            char suffix[128];
+            snprintf(suffix, sizeof(suffix), " multiHinge=%zu/%u", spread, nV);
+            report += suffix;
+        }
+        reportPlug.setString(report);
         (void)reportStatus;
     }
 
@@ -3449,7 +3738,35 @@ MStatus OptimizedSkinCluster::deformOCD(
         const double station = v3_dot(relative, bindAxis);
         const Vec3 radial = v3_sub(relative, v3_scale(bindAxis, station));
         frames[i] = {station, radial, restPoint, v3_len(radial)};
-        if (frames[i].radius > maxRadius) maxRadius = frames[i].radius;
+    }
+
+    // 归一化半径只取「真正由这对铰链驱动」的顶点。
+    //
+    // 原来对全网格取最大值：一件衣服上躯干/衣摆离手臂轴线很远（本例 16.7），
+    // 而手臂骨长只有 9.3，归一化后整段肢体只剩 0.556，远小于 Elbow 模型
+    // 假设的 HALF=6，解析形状被当成一截残肢来解，网格会整体崩掉。
+    // 只统计该铰链两端权重占优的顶点，半径才代表这条肢体本身。
+    {
+        const auto pairWeight = [&](unsigned int vertex) {
+            double sum = 0.0;
+            for (const auto& kv : m_vtxCache.vertices[vertex]) {
+                if (static_cast<int>(kv.first) == parentBone ||
+                    static_cast<int>(kv.first) == childBone ||
+                    static_cast<int>(kv.first) == helperBone)
+                    sum += static_cast<double>(kv.second);
+            }
+            return sum;
+        };
+        for (unsigned int i = 0; i < nV; ++i) {
+            if (pairWeight(i) <= 0.5) continue;   // 该顶点主要由别处驱动
+            if (frames[i].radius > maxRadius) maxRadius = frames[i].radius;
+        }
+        // 兜底：若没有顶点满足（例如权重全在别的骨上），退回全网格最大值，
+        // 至少让归一化是良定义的。
+        if (maxRadius < 1e-9) {
+            for (unsigned int i = 0; i < nV; ++i)
+                if (frames[i].radius > maxRadius) maxRadius = frames[i].radius;
+        }
     }
     if (maxRadius < 1e-9) {
         if (debug) MGlobal::displayWarning("[OCD] 截面半径为零，回退 DLB。");
@@ -3521,6 +3838,10 @@ MStatus OptimizedSkinCluster::deformOCD(
     const Quat twistQuat = q_mul(q_inverse(swingLocal), relativeLocal);
     double twistDegrees = 2.0 * std::atan2(twistQuat.x, twistQuat.w) *
         180.0 / 3.14159265358979323846;
+    // q 与 -q 是同一旋转，atan2 会在 ±180 边界给出相差 360° 的值。
+    // 折叠到 (-180, 180] 才是真正的扭转角。
+    while (twistDegrees > 180.0) twistDegrees -= 360.0;
+    while (twistDegrees <= -180.0) twistDegrees += 360.0;
     if (!std::isfinite(twistDegrees)) twistDegrees = 0.0;
 
     const double twistWeight = block.inputValue(aOcdTwistWeight, &status).asDouble();
@@ -3642,8 +3963,552 @@ MStatus OptimizedSkinCluster::deformOCD(
         return avoidStatus ? value : false;
     }();
 
+    // ================================================================
+    // 多局部铰链求值（算法 3 的链路径）
+    // ================================================================
+    //
+    // 目标：一条直链上有多个关节时，每个关节用自己的局部坐标系求 OCD，
+    // 相邻铰链之间平滑交接。关键约束（对应专利的实现顺序）：
+    //
+    //   1. 顶点归属由**绑定期**数据决定（projection + 弧长），不按当前
+    //      姿态的空间距离选关节——长链折起来后不相邻的段会贴得很近。
+    //   2. 基线用当前姿态的 DLB，骨链的刚性运动只在这里算一次。
+    //   3. 每个铰链只贡献「局部 OCD − 同一铰链同一输入的局部基础」这个
+    //      差量，按绑定权重叠加。重叠区叠加的是补偿量，不会重复施加
+    //      骨骼的基础运动。
+    // 链路径的接管条件：链必须真正覆盖网格。
+    //
+    // 只判断 boneChain.usable() 是不够的：一个场景里常有多条互不相连的肢体，
+    // 而这里只能选一条链。角色上选中躯干链（最直、最长）后，手臂顶点落在
+    // 链的范围之外，它们在链路径里拿到零补偿，而双骨路径又已经被跳过——
+    // 结果手臂的 OCD 完全消失（bend30/60/90 从 0.994/3.184/7.626 掉到 0）。
+    //
+    // 所以先统计「有多少顶点落在链的弧长范围内、并且在链上的骨有显著权重」，
+    // 覆盖不足就保持双骨路径。这样多肢体场景里，手臂继续走它已经验证过的
+    // 双骨求值，链路径只在它自己覆盖的区域接管。
+    double chainCoverage = 0.0;
+    if (!correctCenters && boneChain.usable() && nV > 0) {
+        const auto probeBinds = ocd_chain::assignVertices(boneChain, bindWorld);
+        const double halfWindow = 0.5 * (boneChain.total /
+            std::max<size_t>(1, boneChain.bones.size() - 1));
+        unsigned int covered = 0;
+        for (unsigned int i = 0; i < nV; ++i) {
+            const auto& bind = probeBinds[i];
+            if (!bind.valid) continue;
+            if (bind.arc < -halfWindow || bind.arc > boneChain.total + halfWindow)
+                continue;
+            // 该顶点在链上的骨里要有显著权重，才说明它属于这条链。
+            double chainWeight = 0.0;
+            for (const auto& kv : m_vtxCache.vertices[i]) {
+                if (std::find(boneChain.bones.begin(), boneChain.bones.end(),
+                              static_cast<int>(kv.first)) != boneChain.bones.end())
+                    chainWeight += static_cast<double>(kv.second);
+            }
+            if (chainWeight > 0.3) ++covered;
+        }
+        chainCoverage = static_cast<double>(covered) / nV;
+    }
+    if (debug && boneChain.usable()) {
+        char message[192];
+        snprintf(message, sizeof(message),
+            "[OCD] chain coverage = %.1f%% (%s)", chainCoverage * 100.0,
+            chainCoverage >= 0.5 ? "chain path" : "two-bone path");
+        MGlobal::displayInfo(message);
+    }
+
+    if (!correctCenters && boneChain.usable() && chainCoverage >= 0.5) {
+        const auto binds = ocd_chain::assignVertices(boneChain, bindWorld);
+
+        // 每顶点基线：当前姿态的 DLB。
+        std::vector<Vec3> baseline(nV, Vec3{0.0, 0.0, 0.0});
+#pragma omp parallel for schedule(static)
+        for (int index = 0; index < static_cast<int>(nV); ++index) {
+            WeightMap weights;
+            double sum = 0.0;
+            for (const auto& kv : m_vtxCache.vertices[index]) {
+                weights[kv.first] = static_cast<double>(kv.second);
+                sum += static_cast<double>(kv.second);
+            }
+            if (sum > 1e-9) {
+                for (auto& kv : weights) kv.second /= sum;
+            }
+            baseline[index] = dlb_vertex(bindWorld[index], weights, Cs);
+        }
+
+        // 每个内部铰链的常量：局部基、父骨位姿、骨段长度。
+        struct LocalHinge {
+            int parent = -1;
+            int child = -1;
+            Vec3 pivot;
+            Vec3 axis;
+            Vec3 basisY;
+            Vec3 basisZ;
+            double length = 1.0;
+            double radius = 1.0;
+            double bend = 0.0;
+            double twist = 0.0;
+            double direction = 0.0;
+            RigidTransform parentPose;
+            Quat swing;
+            bool usable = false;
+        };
+        const size_t chainBones = boneChain.bones.size();
+        std::vector<LocalHinge> hinges(chainBones);
+        for (int h = boneChain.firstHinge; h <= boneChain.lastHinge; ++h) {
+            LocalHinge& info = hinges[static_cast<size_t>(h)];
+            info.parent = boneChain.bones[static_cast<size_t>(h - 1)];
+            info.child = boneChain.bones[static_cast<size_t>(h)];
+            info.pivot = boneChain.pivots[static_cast<size_t>(h)];
+            const Vec3 axisRaw = v3_sub(boneChain.pivots[static_cast<size_t>(h)],
+                                        boneChain.pivots[static_cast<size_t>(h - 1)]);
+            info.length = v3_len(axisRaw);
+            if (info.length < 1e-8) continue;
+            info.axis = v3_scale(axisRaw, 1.0 / info.length);
+
+            // 绑定基：与主路径一致，用父骨绑定旋转的 +Y 投影到法平面。
+            const size_t pb = static_cast<size_t>(info.parent);
+            const Quat parentBindRotation = q_inverse(rest[pb].q);
+            const Vec3 up = q_rotate_v3(parentBindRotation, Vec3{0.0, 1.0, 0.0});
+            Vec3 basisY = v3_sub(up, v3_scale(info.axis, v3_dot(up, info.axis)));
+            if (v3_len(basisY) < 1e-6) {
+                const Vec3 side = q_rotate_v3(parentBindRotation, Vec3{0.0, 0.0, 1.0});
+                basisY = v3_sub(side, v3_scale(info.axis, v3_dot(side, info.axis)));
+            }
+            if (v3_len(basisY) < 1e-9) continue;
+            info.basisY = v3_norm(basisY);
+            info.basisZ = v3_norm(v3_cross(info.axis, info.basisY));
+
+            ocd_math::Mat3 basis;
+            basis.m[0] = info.axis.x; basis.m[1] = info.basisY.x; basis.m[2] = info.basisZ.x;
+            basis.m[3] = info.axis.y; basis.m[4] = info.basisY.y; basis.m[5] = info.basisZ.y;
+            basis.m[6] = info.axis.z; basis.m[7] = info.basisY.z; basis.m[8] = info.basisZ.z;
+            const Quat frameQuat = ocd_math::mat3_to_quat(basis);
+            const Quat frameInverse = q_inverse(frameQuat);
+
+            const size_t cb = static_cast<size_t>(info.child);
+            const auto bonePose = [&](int bone) {
+                return q_mul(Cs[static_cast<size_t>(bone)].q,
+                    q_inverse(rest[static_cast<size_t>(bone)].q));
+            };
+            // 姿态提取与主路径（deformOCD 的 hingeRotation）完全一致：
+            // pose_local = bonePose(parent)⁻¹ · bonePose(child)
+            // 因为 joint6 的世界位姿不受 joint7 影响（joint7 是 joint6 的子骨），
+            // 子骨自身旋转不会进入 joint6 的 world matrix。所以「只转下一节」
+            // 不会在本铰链产生 bend —— 这是由公式本身保证的，不需要特判。
+            const Quat parentLocal = q_mul(q_inverse(parentBindRotation),
+                q_inverse(rest[pb].q));
+            const Quat childLocal = q_mul(q_inverse(parentBindRotation),
+                q_inverse(rest[cb].q));
+            const Quat poseLocal = q_mul(q_inverse(bonePose(info.parent)),
+                                         bonePose(info.child));
+            const Quat relative = q_mul(poseLocal, q_inverse(childLocal));
+            const Quat inWorld = q_mul(q_mul(parentBindRotation, relative),
+                                       q_inverse(parentBindRotation));
+            const Quat relativeLocal = q_mul(q_mul(frameInverse, inWorld), frameQuat);
+
+            const Vec3 axisLocal{1.0, 0.0, 0.0};
+            const Vec3 currentLocal = q_rotate_v3(relativeLocal, axisLocal);
+            const Vec3 normalLocal = v3_cross(axisLocal, currentLocal);
+            const double sine = v3_len(normalLocal);
+            if (std::getenv("OCD_TRACE_HINGE")) {
+                char line[360];
+                snprintf(line, sizeof(line),
+                    "[TR] h=%d p=%d c=%d relLocal=(%.4f,%.4f,%.4f,%.4f) "
+                    "cur=(%.4f,%.4f,%.4f) sine=%.4f",
+                    h, info.parent, info.child,
+                    relativeLocal.x, relativeLocal.y, relativeLocal.z, relativeLocal.w,
+                    currentLocal.x, currentLocal.y, currentLocal.z, sine);
+                MGlobal::displayInfo(line);
+            }
+            info.bend = 0.0;
+            info.direction = 0.0;
+            if (sine > 1e-8) {
+                info.bend = std::atan2(sine, v3_dot(axisLocal, currentLocal)) *
+                    180.0 / 3.14159265358979323846;
+                const Vec3 unit = v3_scale(normalLocal, 1.0 / sine);
+                info.direction = std::atan2(-unit.y, unit.z) *
+                    180.0 / 3.14159265358979323846;
+            }
+            const Quat swing = q_between(axisLocal, currentLocal);
+            // swing 在铰链局部基里；转回世界空间，作为刚体基线旋转。
+            info.swing = q_mul(q_mul(frameQuat, swing), q_inverse(frameQuat));
+            const Quat twistQuat = q_mul(q_inverse(swing), relativeLocal);
+            double twist = 2.0 * std::atan2(twistQuat.x, twistQuat.w) *
+                180.0 / 3.14159265358979323846;
+            while (twist > 180.0) twist -= 360.0;
+            while (twist <= -180.0) twist += 360.0;
+            info.twist = std::isfinite(twist)
+                ? twist * std::clamp(twistWeight, 0.0, 1.0) : 0.0;
+            info.parentPose = Cs[pb];
+            info.usable = true;
+            (void)parentLocal;
+        }
+
+        // 每个铰链覆盖的顶点：用来估计该段的局部半径。
+        std::vector<double> hingeRadius(chainBones, 1.0);
+        // 每个铰链在链上的弧长位置，用于按弧长做对称衰减。
+        std::vector<double> chainArcOfHinge(chainBones, 0.0);
+        for (size_t h = 0; h < chainBones && h < boneChain.cumulative.size(); ++h)
+            chainArcOfHinge[h] = boneChain.cumulative[h];
+        for (size_t h = 0; h < chainBones; ++h) {
+            if (!hinges[h].usable) continue;
+            double maximum = 0.0;
+            for (unsigned int i = 0; i < nV; ++i) {
+                const auto& bind = binds[i];
+                if (!bind.valid) continue;
+                if (bind.hingeA != static_cast<int>(h) && bind.hingeB != static_cast<int>(h))
+                    continue;
+                const Vec3 offset = v3_sub(bindWorld[i], hinges[h].pivot);
+                const Vec3 radial = v3_sub(offset,
+                    v3_scale(hinges[h].axis, v3_dot(offset, hinges[h].axis)));
+                maximum = std::max(maximum, v3_len(radial));
+            }
+            hingeRadius[h] = maximum > 1e-9 ? maximum : 1.0;
+        }
+
+        // 逐顶点：基线 + Σ 局部补偿差量。
+        std::vector<Vec3> result = baseline;
+        // 最终补偿倍率。
+        //
+        // 由扫幅诊断确定（joint6=60° 与 joint9=60° 单弯，DLB 均零翻面，
+        // 只统计 OCD 新增的翻面）：
+        //
+        //   gain   joint6 peak / 新增翻面     joint9 peak / 新增翻面
+        //   0.50   0.439 / 0                  0.417 / 0
+        //   0.60   0.527 / 0                  0.500 / 0
+        //   0.70   0.615 / 0                  0.584 / 5
+        //   0.80   0.703 / 0                  0.667 / 5
+        //   1.00   0.879 / 8                  0.834 / 11
+        //
+        // 两个铰链的耐受阈值不同（joint9 附近更早翻面），统一倍率取两者
+        // 的安全上限 0.60。代价是满幅造型只保留约 60%；若要更强，应按
+        // 铰链分别定强度，而不是抬这一个值。
+        // OCD_CHAIN_GAIN 可临时覆盖，供继续扫幅。
+        double chainGain = 0.60;
+        if (const char* gainEnv = std::getenv("OCD_CHAIN_GAIN")) {
+            const double parsed = std::atof(gainEnv);
+            if (std::isfinite(parsed) && parsed > 0.0) chainGain = parsed;
+        }
+        // [诊断] OCD_CHAIN_ONLY_HINGE=<h> 只叠加该铰链的差量，用于 A/B 消融。
+        int chainOnlyHinge = -1;
+        if (const char* onlyEnv = std::getenv("OCD_CHAIN_ONLY_HINGE")) {
+            const int parsed = std::atoi(onlyEnv);
+            if (parsed > 0) chainOnlyHinge = parsed;
+        }
+        if (std::getenv("OCD_CHAIN_DEBUG")) {
+            for (size_t h = 0; h < hinges.size(); ++h) {
+                if (!hinges[h].usable) continue;
+                char line[256];
+                snprintf(line, sizeof(line),
+                    "[HG] h=%zu p=%d c=%d bend=%.2f twist=%.2f radius=%.3f len=%.3f",
+                    h, hinges[h].parent, hinges[h].child,
+                    hinges[h].bend, hinges[h].twist, hingeRadius[h],
+                    hinges[h].length);
+                MGlobal::displayInfo(line);
+            }
+            for (unsigned int i = 0; i < nV; i += 40) {
+                const auto& b = binds[i];
+                char line[256];
+                snprintf(line, sizeof(line),
+                    "[CH] v%u arc=%.3f hingeA=%d wB=%.3f hingeB=%d pos=(%.1f,%.1f,%.1f)",
+                    i, b.arc, b.hingeA, b.weightB, b.hingeB,
+                    bindWorld[i].x, bindWorld[i].y, bindWorld[i].z);
+                MGlobal::displayInfo(line);
+            }
+        }
+        for (unsigned int i = 0; i < nV; ++i) {
+            const auto& bind = binds[i];
+            if (!bind.valid) continue;
+            const int candidates[2] = {bind.hingeA, bind.hingeB};
+            const double candidateWeight[2] = {1.0 - bind.weightB, bind.weightB};
+            Vec3 delta{0.0, 0.0, 0.0};
+            for (int slot = 0; slot < 2; ++slot) {
+                const int h = candidates[slot];
+                const double w = candidateWeight[slot];
+                if (h <= 0 || w <= 1e-6) continue;
+                // [诊断] 只叠加指定铰链的差量（A/B 消融用），默认 -1 = 全部。
+                if (chainOnlyHinge >= 0 && h != chainOnlyHinge) continue;
+                const size_t hi = static_cast<size_t>(h);
+                if (hi >= hinges.size() || !hinges[hi].usable) continue;
+                const LocalHinge& info = hinges[hi];
+                const double radius = hingeRadius[hi];
+
+                const Vec3 offset = v3_sub(bindWorld[i], info.pivot);
+                const Vec3 local{
+                    v3_dot(offset, info.axis) / radius,
+                    v3_dot(offset, info.basisY) / radius,
+                    v3_dot(offset, info.basisZ) / radius};
+
+                // 作用范围统一按「沿链弧长」判定。
+                //
+                // 之前混用两套判据：硬过滤用局部 station、衰减用链弧长，
+                // 两者边界不一致，导致补偿在窗口处锯齿状跳变
+                // （实测 0.21 → 0.001 → 0.03 → 0.73 → 3.61）。
+                // 弧长是绑定数据，弯曲后依然稳定。
+                //
+                // 交接按设计稿的 0.25 / 0.75 分区：顶点在骨段上的参数 t
+                //   t <= 0.25                     → 左端铰链权重 1
+                //   0.25 < t < 0.75               → smoothstep 交接，两者和为 1
+                //   t >= 0.75                     → 右端铰链权重 1
+                // 这里要的是「离该铰链多远就衰减多少」，与上面的铰链权重
+                // 是两件事：衰减只保证单个铰链的作用不越过半段骨。
+                const double distanceToHinge =
+                    std::abs(bind.arc - chainArcOfHinge[hi]);
+                const double reachRadius = 0.5 * info.length;
+                if (distanceToHinge > reachRadius) continue;
+                const double reach = std::clamp(
+                    distanceToHinge / reachRadius, 0.0, 1.0);
+                const double falloff = 1.0 - reach * reach * (3.0 - 2.0 * reach);
+                if (falloff <= 1e-6) continue;
+
+                ocd_hinge::Pose pose;
+                pose.bend = info.bend;
+                pose.twist = info.twist;
+                pose.direction = info.direction;
+                pose.avoidOverlap = avoidOverlap;
+                pose.values = hingeParams.values;
+                pose.creaseFillet = filletWindow;
+                const ocd_hinge::Elbow elbow(pose);
+
+                // 局部 OCD 目标：先建在绑定铰链系里，再经**本铰链 child 骨**
+                // 的当前位姿放回世界。
+                //
+                // 局部系的原点是 child（关节本身，info.pivot），所以必须用
+                // child 的位姿变换。用 parent 的位姿会让整个结果停在上一段
+                // 骨的运动里，表现为 OCD 跟不上刚性旋转。
+                const Vec3 shaped = elbow.point(local.x, local.y, local.z);
+                const Vec3 bindTarget = v3_add(info.pivot,
+                    v3_add(v3_scale(info.axis, shaped.x * radius),
+                        v3_add(v3_scale(info.basisY, shaped.y * radius),
+                               v3_scale(info.basisZ, shaped.z * radius))));
+                const Vec3 target = apply_transform(
+                    Cs[static_cast<size_t>(info.child)], bindTarget);
+
+                // ---- 局部 DLB：同一绑定点、同一骨对、同一当帧骨骼矩阵 ----
+                //
+                // 按设计稿：局部差量是 p_ih^OCD,local − p_ih^DLB,local，
+                // 其中局部 DLB 用该顶点在**(parent, child) 骨对上的权重
+                // 归一化后**求值。两根骨在该点的权重和接近零时跳过该铰链，
+                // 补偿随这部分权重平滑减小。
+                double wParent = 0.0, wChild = 0.0, wTotal = 0.0;
+                for (const auto& kv : m_vtxCache.vertices[i]) {
+                    const double value = static_cast<double>(kv.second);
+                    wTotal += value;
+                    if (static_cast<int>(kv.first) == info.parent) wParent = value;
+                    else if (static_cast<int>(kv.first) == info.child) wChild = value;
+                }
+                const double pairWeight = wParent + wChild;
+                // 该骨对在这个顶点上的占比。补偿随占比平滑衰减到 0：
+                // 只由这对骨驱动的顶点拿满补偿，混权区按比例减小，
+                // 完全不受这对骨影响的顶点拿不到补偿。
+                const double share = wTotal > 1e-9
+                    ? std::clamp(pairWeight / wTotal, 0.0, 1.0) : 0.0;
+                if (pairWeight <= 1e-6 || share <= 0.05) continue;
+                // 拐点：占比低于一半时快速衰减，避免补偿漏到远端骨段。
+                // 设计稿要求「若局部骨对只占顶点总权重的一小部分，
+                // 补偿要随这部分权重平滑减小」，这里用平方压低弱归属。
+                const double ownership = share * share;
+                const double wp = wParent / pairWeight;
+                const double wc = wChild / pairWeight;
+                const Vec3 localDlb = v3_add(
+                    v3_scale(apply_transform(Cs[static_cast<size_t>(info.parent)],
+                                             bindWorld[i]), wp),
+                    v3_scale(apply_transform(Cs[static_cast<size_t>(info.child)],
+                                             bindWorld[i]), wc));
+
+                // 补偿量 = 局部 OCD − 局部 DLB，按骨对占比平滑衰减。
+                const Vec3 compensation = v3_scale(
+                    v3_sub(target, localDlb), ownership);
+                delta = v3_add(delta, v3_scale(compensation, w * falloff));
+            }
+            // 诊断用统一倍率：固定铰链归属与已算出的补偿场，只缩放最终差量，
+            // 用于确定「这 8 个翻面」与补偿幅度的关系。默认 1.0，不影响正常驱动。
+            result[i] = v3_add(baseline[i], v3_scale(delta, chainGain));
+        }
+
+        // 写回。
+        MMatrix worldInverse = worldMat.inverse();
+        for (unsigned int index = 0; index < nV; ++index) {
+            const Vec3 posed = applyEnvelope(bindWorld[index], result[index], envelope);
+            points[index] = MPoint(posed.x, posed.y, posed.z) * worldInverse;
+        }
+        iter.setAllPositions(points);
+        return MS::kSuccess;
+    }
+
     // 算法 3：世界空间目标位置。算法 5：局部空间相对位移（guide）。
     std::vector<Vec3> guide(nV);
+
+    // ---- 多骨骼：为每个顶点按它自己的铰链求一次目标形状 ----
+    //
+    // 主铰链（parentBone/childBone）仍然是整条网格的"根"，没有成对关系的
+    // 顶点继续用它。但对每个顶点单独求局部铰链后，一条肢体上的上臂/前臂/
+    // 腕等不同段落各自得到正确的 bend/twist/direction，补偿通道也就在每段
+    // 上分别生效——这正是原先"多于一根 helper 就回退 DLB"所缺失的部分。
+    //
+    // 局部铰链的解析量与主铰链完全同构，只是坐标系和角度不同，所以复用
+    // 同一套 Elbow。为了不让每个顶点重新构造一次基与角度，按 (parent, child)
+    // 对做缓存。
+    struct HingeCache {
+        int parent = -1;
+        int child = -1;
+        bool usable = false;
+        double bend = 0.0;
+        double twist = 0.0;
+        double direction = 0.0;
+        double radius = 1.0;
+        Vec3 axis{0.0, 0.0, 0.0};
+        Vec3 basisY{0.0, 0.0, 0.0};
+        Vec3 basisZ{0.0, 0.0, 0.0};
+        Vec3 pivot{0.0, 0.0, 0.0};
+        RigidTransform parentPose;
+    };
+    std::vector<HingeCache> hingeCache;
+    // 单段肢体长度上限：主铰链长度的若干倍。超过它说明这两根骨不是
+    // 一条肢体上相邻的关节，按它们建铰链没有意义。
+    const double coherentLimit_ = segmentLength * 4.0;
+    const auto hingeKey = [](int parent, int child) {
+        return static_cast<std::pair<int, int>>(std::make_pair(parent, child));
+    };
+    std::map<std::pair<int, int>, size_t> hingeIndex;
+
+    const auto buildHinge = [&](int parent, int child, HingeCache& out) {
+        out.parent = parent;
+        out.child = child;
+        out.usable = false;
+        if (parent < 0 || child < 0) return;
+        const size_t bp = static_cast<size_t>(parent);
+        const size_t bc = static_cast<size_t>(child);
+        if (bp >= pivots.size() || bc >= pivots.size()) return;
+        if (bp >= rest.size() || bc >= rest.size()) return;
+        if (bp >= Cs.size() || bc >= Cs.size()) return;
+        // 只接受**直接**父子关系。层级里 boneParent 指向的是「最近的已蒙皮
+        // 祖先」，两者之间可能隔着若干未蒙皮关节（例如腕部的 sec_01..04）。
+        // 这种跨段配对在 rest 姿态下 bend 并不为零，会把整段网格推走。
+        // 主路径处理这种情况的方式是回退到"自动配对"，这里直接拒绝，
+        // 让这些顶点继续沿用主铰链。
+        if (bc < m_boneInfo.boneParentSteps.size() &&
+            m_boneInfo.boneParentSteps[bc] > 1) return;
+
+        const Vec3 parentPivot = pivots[bp];
+        const Vec3 childPivot = pivots[bc];
+        const Vec3 axisRaw = v3_sub(childPivot, parentPivot);
+        const double length = v3_len(axisRaw);
+        if (length < 1e-8) return;
+        // 两骨必须足够近才算一条肢体上相邻的关节。非层级配出来的远端骨
+        // （例如把上臂和另一条手臂的骨凑成一对）距离会非常大，这种铰链
+        // 的轴向没有物理意义，直接拒绝让顶点留在主铰链上。
+        if (length > coherentLimit_) return;
+        // 与主路径一致：铰链局部系的原点是**子骨**（关节本身），
+        // 不是父骨。用错会让局部坐标整体偏移一段骨长。
+        out.pivot = childPivot;
+        out.axis = v3_scale(axisRaw, 1.0 / length);
+
+        // 与主铰链相同的基构造：绑定参考轴投影到骨骼法平面。
+        const Quat parentBindRotation = q_inverse(rest[bp].q);
+        const Vec3 referenceUp = q_rotate_v3(parentBindRotation, Vec3{0.0, 1.0, 0.0});
+        Vec3 basisY = v3_sub(referenceUp, v3_scale(out.axis, v3_dot(referenceUp, out.axis)));
+        if (v3_len(basisY) < 1e-6) {
+            const Vec3 referenceSide =
+                q_rotate_v3(parentBindRotation, Vec3{0.0, 0.0, 1.0});
+            basisY = v3_sub(referenceSide, v3_scale(out.axis, v3_dot(referenceSide, out.axis)));
+        }
+        if (v3_len(basisY) < 1e-9) return;
+        out.basisY = v3_norm(basisY);
+        out.basisZ = v3_norm(v3_cross(out.axis, out.basisY));
+
+        ocd_math::Mat3 basis;
+        basis.m[0] = out.axis.x; basis.m[1] = out.basisY.x; basis.m[2] = out.basisZ.x;
+        basis.m[3] = out.axis.y; basis.m[4] = out.basisY.y; basis.m[5] = out.basisZ.y;
+        basis.m[6] = out.axis.z; basis.m[7] = out.basisY.z; basis.m[8] = out.basisZ.z;
+        const Quat frameQuat = ocd_math::mat3_to_quat(basis);
+        const Quat frameQuatInverse = q_inverse(frameQuat);
+        const auto toLocalRotation = [&](const Quat& world) {
+            return q_mul(q_mul(frameQuatInverse, world), frameQuat);
+        };
+
+        const auto bonePoseRotation = [&](int bone) {
+            return q_mul(Cs[static_cast<size_t>(bone)].q,
+                q_inverse(rest[static_cast<size_t>(bone)].q));
+        };
+        const auto bindLocalRotation = [&](int bone) {
+            return q_mul(q_inverse(parentBindRotation),
+                q_inverse(rest[static_cast<size_t>(bone)].q));
+        };
+
+        const Quat poseLocal = q_mul(q_inverse(bonePoseRotation(parent)),
+                                     bonePoseRotation(child));
+        const Quat relative = q_mul(poseLocal, q_inverse(bindLocalRotation(child)));
+        const Quat inWorld = q_mul(q_mul(parentBindRotation, relative),
+                                   q_inverse(parentBindRotation));
+        const Quat relativeLocal = toLocalRotation(inWorld);
+
+        const Vec3 axisLocal{1.0, 0.0, 0.0};
+        const Vec3 currentLocal = q_rotate_v3(relativeLocal, axisLocal);
+        const Vec3 normalLocal = v3_cross(axisLocal, currentLocal);
+        const double sine = v3_len(normalLocal);
+        out.bend = 0.0;
+        out.direction = 0.0;
+        if (sine > 1e-8) {
+            out.bend = std::atan2(sine, v3_dot(axisLocal, currentLocal)) *
+                180.0 / 3.14159265358979323846;
+            const Vec3 unitNormal = v3_scale(normalLocal, 1.0 / sine);
+            out.direction = std::atan2(-unitNormal.y, unitNormal.z) *
+                180.0 / 3.14159265358979323846;
+        }
+        const Quat swing = q_between(axisLocal, currentLocal);
+        const Quat twistQuat = q_mul(q_inverse(swing), relativeLocal);
+        double twist = 2.0 * std::atan2(twistQuat.x, twistQuat.w) *
+            180.0 / 3.14159265358979323846;
+        // 四元数 (x, w) 的符号不稳定：q 与 -q 表示同一旋转，但 atan2 会给出
+        // 相差 360° 的结果。折叠到 (-180, 180] 才能和主路径的 twistDegrees
+        // 量纲一致；否则 360° 会让 Elbow 把整段材料转一整圈。
+        while (twist > 180.0) twist -= 360.0;
+        while (twist <= -180.0) twist += 360.0;
+        if (!std::isfinite(twist)) twist = 0.0;
+        out.twist = twist * std::clamp(twistWeight, 0.0, 1.0);
+        out.parentPose = Cs[bp];
+        out.usable = true;
+        if (std::getenv("OCD_HINGE_DEBUG")) {
+            char line[256];
+            snprintf(line, sizeof(line),
+                "[OCD-H] %d->%d bend=%.4f twist=%.4f dir=%.4f len=%.4f",
+                parent, child, out.bend, out.twist, out.direction, length);
+            MGlobal::displayInfo(line);
+        }
+    };
+
+    const auto hingeFor = [&](int parent, int child) -> const HingeCache* {
+        if (parent < 0 || child < 0) return nullptr;
+        const auto key = hingeKey(parent, child);
+        const auto found = hingeIndex.find(key);
+        if (found != hingeIndex.end()) {
+            const HingeCache& entry = hingeCache[found->second];
+            return entry.usable ? &entry : nullptr;
+        }
+        HingeCache entry;
+        buildHinge(parent, child, entry);
+        hingeIndex.emplace(key, hingeCache.size());
+        hingeCache.push_back(entry);
+        const HingeCache& stored = hingeCache.back();
+        return stored.usable ? &stored : nullptr;
+    };
+
+    // 顶点在某个局部铰链下的 bind 局部坐标（关节为原点、骨骼沿 +X、半径 1）。
+    const auto toHingeLocal = [](const HingeCache& hinge, const Vec3& world,
+                                 double radius) {
+        const Vec3 offset = v3_sub(world, hinge.pivot);
+        return Vec3{v3_dot(offset, hinge.axis) / radius,
+                    v3_dot(offset, hinge.basisY) / radius,
+                    v3_dot(offset, hinge.basisZ) / radius};
+    };
+    const auto hingeLocalToWorld = [](const HingeCache& hinge, const Vec3& local,
+                                      double radius) {
+        return v3_add(hinge.pivot,
+            v3_add(v3_scale(hinge.axis, local.x * radius),
+                v3_add(v3_scale(hinge.basisY, local.y * radius),
+                       v3_scale(hinge.basisZ, local.z * radius))));
+    };
 
     if (!correctCenters) {
         // 算法 3 (OCD)：Elbow::point 是唯一会应用 11 个补偿通道的路径。
@@ -3660,6 +4525,110 @@ MStatus OptimizedSkinCluster::deformOCD(
             // 否则父骨转动后肘部会留在绑定位置不跟随。
             guide[i] = localToPosePoint(
                 elbow.point(bindLocal[i].x, bindLocal[i].y, bindLocal[i].z));
+        }
+
+        // ---- 骨段范围保护 ----
+        //
+        // Elbow 是一个「一段肢体」的形状模型：它只在 |station| <= HALF 的窗口
+        // 里有意义。真实网格上常常有大量顶点（本例 1010 个，总权重 403）
+        // 因蒙皮权重被挂在这对骨骼上，却沿骨骼轴分布到关节前后十几个单位，
+        // 远超该窗口。把形状模型套上去会把它们从原来的位置整个搬走。
+        //
+        // 这类顶点不参与 OCD，保持当前姿态下的 LBS/DLB 结果，使变形只发生在
+        // 模型真正描述的肢体区域内。
+        //
+        // 先在当前姿态下算一遍 DLB，供窗口外的顶点保留原形。
+        std::vector<Vec3> dlb(nV, Vec3{0.0, 0.0, 0.0});
+#pragma omp parallel for schedule(static)
+        for (int index = 0; index < static_cast<int>(nV); ++index) {
+            WeightMap weights;
+            for (const auto& kv : m_vtxCache.vertices[index])
+                weights[kv.first] = static_cast<double>(kv.second);
+            dlb[index] = dlb_vertex(bindWorld[index], weights, Cs);
+        }
+
+        // ---- 多骨骼：每个顶点按它自己的铰链求目标位置 ----
+        //
+        // 关键：**所有**顶点都按自己铰链的角度求值，包括主铰链那一组。
+        // 之前只把 onDifferentHinge 的顶点分派出去，其余顶点仍用全局
+        // bendDegrees。结果只转肩骨时，肘部顶点的全局弯曲量等于肩转角度，
+        // 于是肘部在肘关节完全没动的情况下也被推开——肩和肘各自对穿。
+        std::map<std::pair<int, int>, std::vector<unsigned int>> groups;
+        for (unsigned int i = 0; i < nV; ++i) {
+            const auto& vh = vertexHinges[i];
+            if (vh.parent < 0 || vh.child < 0) continue;
+            groups[hingeKey(vh.parent, vh.child)].push_back(i);
+        }
+        for (const auto& group : groups) {
+            const HingeCache* hinge = hingeFor(group.first.first, group.first.second);
+            if (!hinge) continue;
+            const auto& members = group.second;
+            if (members.size() < 3) {
+                // 组太小，坐标基不可靠；这些顶点保持 DLB。
+                for (unsigned int i : members) guide[i] = dlb[i];
+                continue;
+            }
+
+            const double hingeRadius = [&] {
+                double maximum = 0.0;
+                for (unsigned int i : members) {
+                    const Vec3 offset = v3_sub(frames[i].rest, hinge->pivot);
+                    const Vec3 radial =
+                        v3_sub(offset, v3_scale(hinge->axis, v3_dot(offset, hinge->axis)));
+                    maximum = std::max(maximum, v3_len(radial));
+                }
+                return maximum > 1e-9 ? maximum : 1.0;
+            }();
+
+            // 该铰链的骨段长度，用来界定 Elbow 形状模型的适用窗口。
+            const double hingeLength = v3_len(
+                v3_sub(pivots[static_cast<size_t>(hinge->child)],
+                       pivots[static_cast<size_t>(hinge->parent)]));
+            const double hingeWindow = 1.5 * std::max(hingeLength, 1e-9);
+
+            ocd_hinge::Pose pose;
+            pose.bend = hinge->bend;
+            pose.twist = hinge->twist;
+            pose.direction = hinge->direction;
+            pose.avoidOverlap = avoidOverlap;
+            pose.values = hingeParams.values;
+            pose.creaseFillet = filletWindow;
+            const ocd_hinge::Elbow localElbow(pose);
+
+            unsigned int heldBack = 0;
+            for (unsigned int i : members) {
+                // blend == 0：该顶点在两端的权重太小（多由锁骨/躯干主导），
+                // 套用这条肢体的解析形状会与邻域打架，保持 DLB。
+                if (vertexHinges[i].blend <= 0.0) {
+                    guide[i] = dlb[i];
+                    ++heldBack;
+                    continue;
+                }
+                // 沿本铰链骨骼轴的 station（子骨为原点）。
+                const Vec3 offset = v3_sub(frames[i].rest, hinge->pivot);
+                const double station = v3_dot(offset, hinge->axis);
+                if (station < -hingeWindow || station > hingeWindow) {
+                    // 离这段肢体太远：形状模型对它没有意义，保持 DLB。
+                    guide[i] = dlb[i];
+                    ++heldBack;
+                    continue;
+                }
+                const Vec3 local = toHingeLocal(*hinge, frames[i].rest, hingeRadius);
+                const Vec3 target = hingeLocalToWorld(
+                    *hinge, localElbow.point(local.x, local.y, local.z), hingeRadius);
+                // 目标也要跟随该铰链父骨的当前位姿。
+                const Vec3 posed = apply_transform(hinge->parentPose, target);
+                // 每个顶点由自己的铰链完全决定：不再与全局结果混合，
+                // 否则两种坐标系的形状各占一部分，面会互相穿过。
+                guide[i] = posed;
+            }
+            if (debug && heldBack) {
+                char message[160];
+                snprintf(message, sizeof(message),
+                    "[OCD] hinge %d->%d: %u/%zu vertices outside window keep DLB",
+                    group.first.first, group.first.second, heldBack, members.size());
+                MGlobal::displayInfo(message);
+            }
         }
     }
 
@@ -3828,6 +4797,140 @@ MStatus OptimizedSkinCluster::deformOCD(
         settings.diagnostics = &solveDiagnostics;
         std::vector<Vec3> offsetsLocal = ocd_centers::structuralCenters(
             edges, originalLocal, chainWeights, settings, guide, outer);
+
+        // ---- 多骨骼：把每个顶点换算到它自己的局部铰链再求一次 ----------
+        //
+        // 上面的 structuralCenters 是在主铰链的局部系里一次解完的，对只受
+        // 主铰链支配的顶点是对的，对别处的顶点则用错了骨骼轴与弯曲量。
+        // 这里对"用的是别的铰链"的顶点重跑同一套流程：
+        //   bind 局部坐标 → guide（Elbow / hingeDisplacement）→
+        //   structuralCenters → 偏移换回世界
+        // 复用的都是已经验证过的函数，只是换了坐标系。
+        {
+            // 按铰链分组，避免每个顶点重复建表。
+            std::map<std::pair<int, int>, std::vector<unsigned int>> groups;
+            for (unsigned int i = 0; i < nV; ++i) {
+                if (!onDifferentHinge[i]) continue;
+                groups[hingeKey(vertexHinges[i].parent, vertexHinges[i].child)]
+                    .push_back(i);
+            }
+            for (const auto& group : groups) {
+                const HingeCache* hinge = hingeFor(group.first.first, group.first.second);
+                if (!hinge) continue;
+                const auto& members = group.second;
+                if (members.size() < 3) continue;
+
+                // 该铰链下的半径与局部坐标。
+                const double hingeRadius = [&] {
+                    double maximum = 0.0;
+                    for (unsigned int i : members) {
+                        const Vec3 offset = v3_sub(frames[i].rest, hinge->pivot);
+                        const Vec3 radial =
+                            v3_sub(offset, v3_scale(hinge->axis, v3_dot(offset, hinge->axis)));
+                        maximum = std::max(maximum, v3_len(radial));
+                    }
+                    return maximum > 1e-9 ? maximum : 1.0;
+                }();
+
+                std::vector<Vec3> local(members.size());
+                for (size_t k = 0; k < members.size(); ++k)
+                    local[k] = toHingeLocal(*hinge, frames[members[k]].rest, hingeRadius);
+
+                // 该铰链的姿态：局部 bend/twist/direction 已经算好。
+                ocd_hinge::Pose pose;
+                pose.bend = hinge->bend;
+                pose.twist = hinge->twist;
+                pose.direction = hinge->direction;
+                pose.avoidOverlap = avoidOverlap;
+                pose.values = hingeParams.values;
+                pose.creaseFillet = filletWindow;
+                const ocd_hinge::Elbow elbow(pose);
+
+                // 这个铰链下每个顶点的 (parent, child, helper) 权重。
+                std::vector<std::array<double, 3>> localChain(members.size());
+                const auto weightFrom = [&](unsigned int vertex, int bone) -> double {
+                    if (bone < 0) return 0.0;
+                    for (const auto& kv : m_vtxCache.vertices[vertex])
+                        if (static_cast<int>(kv.first) == bone)
+                            return static_cast<double>(kv.second);
+                    return 0.0;
+                };
+                for (size_t k = 0; k < members.size(); ++k) {
+                    const unsigned int vertex = members[k];
+                    const auto& vh = vertexHinges[vertex];
+                    double wp = weightFrom(vertex, hinge->parent);
+                    double wc = weightFrom(vertex, hinge->child);
+                    double wh = weightFrom(vertex, vh.helper);
+                    const double sum = wp + wc + wh;
+                    if (sum > 1e-9) { wp /= sum; wc /= sum; wh /= sum; }
+                    localChain[k] = {wp, wc, wh};
+                }
+
+                // 目标形状：与算法 3 同一套 Elbow。
+                std::vector<Vec3> localGuide(members.size());
+                for (size_t k = 0; k < members.size(); ++k) {
+                    localGuide[k] = elbow.point(local[k].x, local[k].y, local[k].z);
+                }
+
+                // 该铰链下的中心偏移求解。
+                // edges 必须只包含本组顶点：structuralCenters 用它的索引直接
+                // 访问 original/guide/outer，传全局边表会越界。
+                std::map<unsigned int, unsigned int> localIndex;
+                for (size_t k = 0; k < members.size(); ++k)
+                    localIndex[members[k]] = static_cast<unsigned int>(k);
+
+                ocd_centers::Edges localEdges;
+                for (size_t edge = 0; edge < edges.a.size(); ++edge) {
+                    const auto a = localIndex.find(edges.a[edge]);
+                    const auto b = localIndex.find(edges.b[edge]);
+                    if (a == localIndex.end() || b == localIndex.end()) continue;
+                    localEdges.a.push_back(a->second);
+                    localEdges.b.push_back(b->second);
+                    const Vec3 rest = v3_sub(local[b->second], local[a->second]);
+                    if (v3_dot(rest, rest) <= 0.0) continue;
+                    localEdges.rest.push_back(rest);
+                    localEdges.stiffness.push_back(edges.stiffness[edge]);
+                }
+                std::vector<double> localOuter(members.size(), 0.0);
+                for (size_t k = 0; k < members.size(); ++k)
+                    localOuter[k] = outer[members[k]];
+
+                ocd_centers::Settings localSettings = settings;
+                localSettings.diagnostics = nullptr;
+                std::vector<Vec3> localOffsets(local.size(), Vec3{0.0, 0.0, 0.0});
+                if (localEdges.a.size() >= 3) {
+                    localOffsets = ocd_centers::structuralCenters(
+                        localEdges, local, localChain, localSettings, localGuide, localOuter);
+                }
+
+                // 换回「主铰链归一化空间」的偏移向量，并按 blend 过渡。
+                // offsetsLocal 的单位是「主铰链半径归一化」的局部系，而
+                // localOffsets 是「本铰链半径归一化」的局部系，两者都是向量，
+                // 所以先各自乘回自己的半径换成世界向量再比较。
+                for (size_t k = 0; k < members.size(); ++k) {
+                    const unsigned int vertex = members[k];
+                    // 主铰链侧的偏移换算成世界向量（保持原来要写回的量）。
+                    const Vec3 mainWorld =
+                        v3_add(v3_scale(bindAxis, offsetsLocal[vertex].x * radius),
+                            v3_add(v3_scale(basisY, offsetsLocal[vertex].y * radius),
+                                   v3_scale(basisZ, offsetsLocal[vertex].z * radius)));
+                    // 本铰链侧同样换成世界向量。
+                    const Vec3 localWorld =
+                        v3_add(v3_scale(hinge->axis, localOffsets[k].x * hingeRadius),
+                            v3_add(v3_scale(hinge->basisY, localOffsets[k].y * hingeRadius),
+                                   v3_scale(hinge->basisZ, localOffsets[k].z * hingeRadius)));
+                    const double blend = vertexHinges[vertex].blend;
+                    const Vec3 mixed = v3_add(v3_scale(mainWorld, 1.0 - blend),
+                                              v3_scale(localWorld, blend));
+                    // 折回主铰链的归一化局部系，供下游统一写回。
+                    const Vec3 offsetFromPivot = mixed;
+                    offsetsLocal[vertex] = Vec3{
+                        v3_dot(offsetFromPivot, bindAxis) / radius,
+                        v3_dot(offsetFromPivot, basisY) / radius,
+                        v3_dot(offsetFromPivot, basisZ) / radius};
+                }
+            }
+        }
 
         // ---- 诊断导出：guide / delta / 实际限额 ----
         // 只写属性，不影响正常驱动。

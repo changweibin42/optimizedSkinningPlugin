@@ -76,6 +76,8 @@ public:
     static MObject aOcdOuterGather;
     static MObject aOcdBendFlip;
     static MObject aOcdElbowGuide;
+    /// 主铰链覆盖不足时，把整条网格交给影响/偏移曲线路径（专利通用求值）。
+    static MObject aOcdCurveFallback;
     // station=0 处折角的圆角窗口，单位是肢体半径的倍数。
     // 0 = 关闭（参考实现的硬旋转切换）。参考实现在这里有一个 15.5° 的折角：
     // 458 点的低密度网格跨过去了看不出来，16080 点就如实采出来成刀口。
