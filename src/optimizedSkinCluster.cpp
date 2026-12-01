@@ -4008,15 +4008,27 @@ MStatus OptimizedSkinCluster::deformOCD(
         }
         chainCoverage = static_cast<double>(covered) / nV;
     }
+    // 覆盖率门槛，可用 OCD_CHAIN_COVERAGE 临时覆盖。
+    //
+    // 默认 0.5 是为了多肢体场景：角色上躯干链只覆盖 48.8%，低于门限就退回
+    // 双骨路径，手臂的补偿才不会被抢走。但这也意味着「覆盖不足的链」在默认
+    // 配置下测不到——要标定它对 gain 的耐受度，就得能强制它接管。
+    // 这个开关仅用于标定，默认行为不变。
+    double chainCoverageGate = 0.5;
+    if (const char* gateEnv = std::getenv("OCD_CHAIN_COVERAGE")) {
+        const double parsed = std::atof(gateEnv);
+        if (std::isfinite(parsed) && parsed >= 0.0) chainCoverageGate = parsed;
+    }
     if (debug && boneChain.usable()) {
-        char message[192];
+        char message[224];
         snprintf(message, sizeof(message),
-            "[OCD] chain coverage = %.1f%% (%s)", chainCoverage * 100.0,
-            chainCoverage >= 0.5 ? "chain path" : "two-bone path");
+            "[OCD] chain coverage = %.1f%% (gate %.2f -> %s)", chainCoverage * 100.0,
+            chainCoverageGate,
+            chainCoverage >= chainCoverageGate ? "chain path" : "two-bone path");
         MGlobal::displayInfo(message);
     }
 
-    if (!correctCenters && boneChain.usable() && chainCoverage >= 0.5) {
+    if (!correctCenters && boneChain.usable() && chainCoverage >= chainCoverageGate) {
         const auto binds = ocd_chain::assignVertices(boneChain, bindWorld);
 
         // 每顶点基线：当前姿态的 DLB。
@@ -4183,11 +4195,71 @@ MStatus OptimizedSkinCluster::deformOCD(
         // 两个铰链的耐受阈值不同（joint9 附近更早翻面），统一倍率取两者
         // 的安全上限 0.60。代价是满幅造型只保留约 60%；若要更强，应按
         // 铰链分别定强度，而不是抬这一个值。
-        // OCD_CHAIN_GAIN 可临时覆盖，供继续扫幅。
+        //
+        // ---- 随链几何自适应 ----
+        //
+        // 但 0.60 只是「圆柱比例」下的安全值。Elbow 的补偿按半径归一化，
+        // 补偿的绝对位移正比于半径，而相邻环间距不随半径变，所以翻面风险
+        // 正比于 radius/segment。比例更大的链（躯干 R/seg≈3.3）需要更小的倍率。
+        //
+        // 实测标定点（"最差法向点积不再退化"的最大倍率），口径与下方实现一致：
+        //   圆柱  ratio = 1.00/2.00 = 0.50  -> 0.60（保守取两铰链共同安全值，
+        //                                        单铰链实测上限是 0.80）
+        //   躯干  ratio = 中位半径/中位段长 = 6.40 -> 0.15
+        //   注：躯干早期用「Torso3 单铰链 3.33」标出 0.18，但实现用的是整条链
+        //   的几何比例（6.40），两者口径不同。这里全部改用实现口径重测。
+        // 两点拟合：gain = 0.4116 * ratio^(-0.5438)。
+        //
+        // 两处关键修正（上一版把 test010 的 gain 抬到 0.80 导致回归失败）：
+        //   1. 用链内**最不利**铰链的 ratio（max），不是平均。平均会被
+        //      个别大半径铰链（如 Chest 段 R≈19）拉高，与标定时的单铰链
+        //      口径不一致，等于换了变量。
+        //   2. 上限钳到 0.60——圆柱 0.80 虽是实测上限，但 joint9 在 0.80
+        //      已处临界（0.80 时新增 5 个翻面），而 0.60 是两个铰链共同的
+        //      安全值。自适应的目的只是**降低**大比例链的风险，不该抬高
+        //      已验证的安全值。
+        // 链的几何比例：用「半径中位数 / 段长中位数」。
+        //
+        // 不能用 max(radius/segment)。角色上 hip_jnt → Torso1_jnt 的段长
+        // 只有 0.038（两关节几乎重合），半径却是 10.35，单点比值 274，
+        // 直接把 worst ratio 拉到 299，gain 被压到 0.05 下限，整条链的
+        // 补偿等于关掉。
+        //
+        // 也不能用平均。平均会被 Chest 段（R≈19、seg≈10）拉高，与标定阈值
+        // 时用的单铰链 3.33 口径不一致。
+        //
+        // 中位数对两者都稳健：既不受单个退化段主导，也不被个别大段拉高，
+        // 代表的是「这条链上典型铰链的截面相对段长有多大」。
+        std::vector<double> ratioRadii;
+        std::vector<double> ratioSegments;
+        for (size_t h = 0; h < hinges.size(); ++h) {
+            if (!hinges[h].usable || hinges[h].length < 1e-9) continue;
+            ratioRadii.push_back(hingeRadius[h]);
+            ratioSegments.push_back(hinges[h].length);
+        }
+        double worstRatio = 0.0;
+        if (!ratioRadii.empty()) {
+            std::sort(ratioRadii.begin(), ratioRadii.end());
+            std::sort(ratioSegments.begin(), ratioSegments.end());
+            const double medianRadius = ratioRadii[ratioRadii.size() / 2];
+            const double medianSegment = ratioSegments[ratioSegments.size() / 2];
+            if (medianSegment > 1e-9) worstRatio = medianRadius / medianSegment;
+        }
         double chainGain = 0.60;
+        if (worstRatio > 1e-9) {
+            const double raw = 0.4116 * std::pow(worstRatio, -0.5438);
+            chainGain = std::clamp(std::min(raw, 0.60), 0.05, 0.60);
+        }
         if (const char* gainEnv = std::getenv("OCD_CHAIN_GAIN")) {
             const double parsed = std::atof(gainEnv);
             if (std::isfinite(parsed) && parsed > 0.0) chainGain = parsed;
+        }
+        if (debug) {
+            char message[224];
+            snprintf(message, sizeof(message),
+                "[OCD] chain gain: worst ratio=%.3f -> gain=%.3f", worstRatio,
+                chainGain);
+            MGlobal::displayInfo(message);
         }
         // [诊断] OCD_CHAIN_ONLY_HINGE=<h> 只叠加该铰链的差量，用于 A/B 消融。
         int chainOnlyHinge = -1;
