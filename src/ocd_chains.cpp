@@ -448,8 +448,6 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
         }
 
         // relative = F * C * inverse(P) * transpose(F)
-        const Quat skinChild = skinLinear(hinge.child);
-        const Quat skinParent = skinLinear(hinge.parent);
         ocd_math::Mat3 F;
         F.m[0] = hinge.axis.x;   F.m[1] = hinge.axis.y;   F.m[2] = hinge.axis.z;
         F.m[3] = hinge.basisY.x; F.m[4] = hinge.basisY.y; F.m[5] = hinge.basisY.z;
@@ -494,7 +492,7 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
         // 本文件的 C 是列向量语义（apply 时 v' = C·v），故按行打包 C 的三列。
         //
         // 关键：第三个参数必须直接传 Cs[csIndex].q 这个原始左值
-        //（不是 skinChild 副本），这样日志里的 qAddress 才能判断
+        //（不是临时四元数副本），这样日志里的 qAddress 才能判断
         // 生产端写入的 out_pose[i].q 与消费端读到的 Cs 是否是同一元素。
         if (context.trace != nullptr && context.trace->tracks(hinge.child)) {
             const ocd_math::Mat3 cRowT = C.transposed();
@@ -625,8 +623,8 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
             const Vec3 p = chain.bindPoints[k];
             const Vec3 trueVec = v3_sub(p, hinge.pivotBind);
 
-            const Vec3 rigid0 = v3_add(mathcore::q_rotate_v3(skinParent, trueVec), o);
-            const Vec3 rigid1 = v3_add(mathcore::q_rotate_v3(skinChild, trueVec), o);
+            const Vec3 rigid0 = v3_add(P.apply(trueVec), o);
+            const Vec3 rigid1 = v3_add(C.apply(trueVec), o);
             const Vec3 base = v3_add(rigid0,
                 v3_scale(v3_sub(rigid1, rigid0), hinge.downstream[k]));
 
@@ -642,14 +640,16 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
             Vec3 analyticDbg{0.0, 0.0, 0.0};
             Vec3 diffWorldDbg{0.0, 0.0, 0.0};
             // 范围外仍需计算差量：用刚性分支点与基线的差。
-            if (std::abs(hinge.localX[k]) < kHalf) {
+            const bool inside = std::abs(hinge.localX[k]) < kHalf;
+            if (inside) {
                 const Vec3 local{hinge.localX[k], hinge.localY[k], hinge.localZ[k]};
                 const Vec3 shaped = elbow.point(local.x, local.y, local.z);
                 shapedDbg = shaped;
 
                 // [ELBOW] 刚返回的局部值，在乘 R / 转空间 / 加偏移之前。
                 if (std::getenv("OCD_ELBOW_TRACE_FILE") != nullptr &&
-                    chain.vertices[k] == 894 && hinge.child == 18) {
+                    ((chain.vertices[k] == 894 && hinge.child == 18) ||
+                     (chain.vertices[k] == 3291 && hinge.child == 6))) {
                     std::string eline = "[ELBOW] ";
                     char ehead[512];
                     snprintf(ehead, sizeof(ehead),
@@ -674,8 +674,7 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
                     v3_scale(hinge.axis, shaped.x * hinge.radius),
                     v3_add(v3_scale(hinge.basisY, shaped.y * hinge.radius),
                            v3_scale(hinge.basisZ, shaped.z * hinge.radius)));
-                const Vec3 analytic =
-                    v3_add(mathcore::q_rotate_v3(skinParent, shapedBind), o);
+                const Vec3 analytic = v3_add(P.apply(shapedBind), o);
                 // 缓存保存 F 基下的分量，先回到绑定世界基，再按分支回填。
                 const Vec3 diffBind = hingeToBind.apply(diffLocal);
                 const ocd_math::Mat3& branchLinear = positive ? C : P;
@@ -717,9 +716,13 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
 
             // [RECON] 世界重建的完整中间量。放在 pos / delta 定稿之后、
             // 链权重累加之前，因此日志里的 pos 与 delta 都是最终解析值。
+            const bool reconArm = hinge.child == 18 &&
+                (chain.vertices[k] == 894 || chain.vertices[k] == 1646);
+            const bool reconTorso = chain.vertices[k] == 3291 &&
+                hinge.child == 6 && h == 4 && !chain.bones.empty() &&
+                chain.bones.front() == 0 && chain.bones.back() == 14;
             if (std::getenv("OCD_RECON_TRACE_FILE") != nullptr &&
-                (chain.vertices[k] == 894 || chain.vertices[k] == 1646) &&
-                hinge.child == 18) {
+                (reconArm || reconTorso)) {
                 const Vec3 deltaFinal = v3_sub(pos, base);
                 // refvec 和 trueVec 都在绑定世界基下。
                 const Vec3 refvecDbg = v3_add(
@@ -731,14 +734,17 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
                 char rhead[1280];
                 snprintf(rhead, sizeof(rhead),
                     "call=%llu vertex=%u R=%.17g "
-                    "chainHead=%d chainTail=%d h=%zu childId=%d "
+                    "chainHead=%d chainTail=%d h=%zu parentId=%d childId=%d inside=%d "
+                    "bend=%.17g twist=%.17g dir=%.17g "
                     "F=(%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g) "
                     "P=(%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g) "
                     "C=(%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g) "
                     "o=(%.17g,%.17g,%.17g) ",
                     context.boneReadCall, chain.vertices[k], hinge.radius,
                     chain.bones.empty() ? -1 : chain.bones.front(),
-                    chain.bones.empty() ? -1 : chain.bones.back(), h, hinge.child,
+                    chain.bones.empty() ? -1 : chain.bones.back(),
+                    h, hinge.parent, hinge.child, inside ? 1 : 0,
+                    bend, twist, direction,
                     F.m[0], F.m[1], F.m[2], F.m[3], F.m[4], F.m[5],
                     F.m[6], F.m[7], F.m[8],
                     P.m[0], P.m[1], P.m[2], P.m[3], P.m[4], P.m[5],
@@ -747,9 +753,10 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
                     C.m[6], C.m[7], C.m[8],
                     o.x, o.y, o.z);
                 rline += rhead;
-                char rbody[1792];
+                char rbody[2304];
                 snprintf(rbody, sizeof(rbody),
                     "L=(%.17g,%.17g,%.17g) "
+                    "bindPoint=(%.17g,%.17g,%.17g) pivotBind=(%.17g,%.17g,%.17g) "
                     "refvecBind=(%.17g,%.17g,%.17g) "
                     "truevecBind=(%.17g,%.17g,%.17g) "
                     "diffLocal=(%.17g,%.17g,%.17g) "
@@ -764,6 +771,8 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
                     "pos=(%.17g,%.17g,%.17g) base=(%.17g,%.17g,%.17g) "
                     "delta=(%.17g,%.17g,%.17g)",
                     hinge.localX[k], hinge.localY[k], hinge.localZ[k],
+                    p.x, p.y, p.z,
+                    hinge.pivotBind.x, hinge.pivotBind.y, hinge.pivotBind.z,
                     refvecDbg.x, refvecDbg.y, refvecDbg.z,
                     trueVec.x, trueVec.y, trueVec.z,
                     diffLocal.x, diffLocal.y, diffLocal.z,
