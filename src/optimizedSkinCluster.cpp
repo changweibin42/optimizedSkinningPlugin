@@ -1,10 +1,11 @@
-#include "optimizedSkinCluster.h"
+﻿#include "optimizedSkinCluster.h"
 #include "algorithms.h"
 #include "cor_curve.h"
 #include "dlb_gpu.h"
 #include "node_ids.h"
 #include "ocd_multi.h"
 #include "ocd_chain.h"
+#include "ocd_chains.h"
 #include "plugin_debug.h"
 
 #include <maya/MEvaluationNode.h>
@@ -1162,9 +1163,19 @@ bool OptimizedSkinCluster::readBoneTransforms(
     MDataBlock& block,
     std::vector<mathcore::RigidTransform>& out_rest,
     std::vector<mathcore::RigidTransform>& out_pose,
-    std::vector<mathcore::Quat>& out_pose_qs) {
+    std::vector<mathcore::Quat>& out_pose_qs,
+    std::vector<mathcore::Vec3>* out_pose_t,
+    std::vector<char>* out_pose_t_valid,
+    unsigned long long* out_call_id,
+    ocd_diagnostic::Trace* trace,
+    std::vector<MMatrix>* out_pose_mat,
+    std::vector<MMatrix>* out_bind_pre_mat) {
 
     const unsigned int MAX_BONES = 1024;
+    // [P3] 调用编号：供消费端关联同一组输入。
+    static unsigned long long s_boneReadCall = 0;
+    const unsigned long long callId = ++s_boneReadCall;
+    if (out_call_id != nullptr) *out_call_id = callId;
     MStatus status;
     MArrayDataHandle matH = block.inputArrayValue(MPxSkinCluster::matrix, &status);
     if (!status) return false;
@@ -1194,6 +1205,10 @@ bool OptimizedSkinCluster::readBoneTransforms(
     std::vector<mathcore::Vec3> poseT(maxIdx + 1);
     std::vector<mathcore::Quat> restQ(maxIdx + 1);
     std::vector<mathcore::Vec3> restT(maxIdx + 1);
+    // 原始 4×4（Maya 行向量约定）。链内核按笔记 §4 直接用
+    // T = bindPreMatrix * matrix 求线性部分，避开四元数乘序歧义。
+    std::vector<MMatrix> poseM(maxIdx + 1);
+    std::vector<MMatrix> bindPreM(maxIdx + 1);
     for (unsigned int i = 0; i <= maxIdx; ++i) {
         poseQ[i] = { 0, 0, 0, 1 };
         restQ[i] = { 0, 0, 0, 1 };
@@ -1212,6 +1227,8 @@ bool OptimizedSkinCluster::readBoneTransforms(
         MQuaternion q = tm.rotation();
         poseQ[idx] = { q.x, q.y, q.z, q.w };
         poseT[idx] = { m[3][0], m[3][1], m[3][2] };
+        poseM[idx] = m;
+        if (trace != nullptr && trace->tracks(idx)) trace->recordPose(m, poseQ[idx]);
     }
 
     for (unsigned int i = 0; i < nBpm; ++i) {
@@ -1227,6 +1244,8 @@ bool OptimizedSkinCluster::readBoneTransforms(
         MQuaternion q = tm.rotation();
         restQ[idx] = { q.x, q.y, q.z, q.w };
         restT[idx] = { m[3][0], m[3][1], m[3][2] };
+        bindPreM[idx] = m;
+        if (trace != nullptr && trace->tracks(idx)) trace->recordBindPre(m);
     }
 
     out_rest.resize(maxIdx + 1);
@@ -1241,7 +1260,20 @@ bool OptimizedSkinCluster::readBoneTransforms(
                                poseT[i].z + rot.z };
         out_pose[i] = { c_q, c_t };
         out_pose_qs[i] = poseQ[i];
+        if (trace != nullptr && trace->tracks(i))
+            trace->recordProduced(out_pose[i].q);
     }
+
+    // matrix[logicalIndex] 的平移：关节当前世界位置（笔记里的 o）。
+    // 用 idxList 标记真实存在的插头，空槽保持 invalid，避免与 (0,0,0) 混淆。
+    if (out_pose_t != nullptr) *out_pose_t = poseT;
+    if (out_pose_t_valid != nullptr) {
+        out_pose_t_valid->assign(maxIdx + 1, 0);
+        for (unsigned int idx : idxList)
+            if (idx <= maxIdx) (*out_pose_t_valid)[idx] = 1;
+    }
+    if (out_pose_mat != nullptr) *out_pose_mat = poseM;
+    if (out_bind_pre_mat != nullptr) *out_bind_pre_mat = bindPreM;
     return true;
 }
 
@@ -3251,7 +3283,17 @@ MStatus OptimizedSkinCluster::deformOCD(
 
     std::vector<RigidTransform> rest, Cs;
     std::vector<Quat> poseQ;
-    if (!readBoneTransforms(block, rest, Cs, poseQ)) return MS::kSuccess;
+    // matrix[i] 的平移 = 关节当前世界位置（笔记 §4 的 o）；
+    // 另带原始 4×4 供链内核直接做 T = bindPre * matrix。
+    std::vector<Vec3> poseT;
+    std::vector<char> poseTValid;
+    std::vector<MMatrix> poseM, bindPreM;
+    unsigned long long boneReadCall = 0;
+    ocd_diagnostic::Trace matrixTrace(
+        std::getenv("OCD_MATRIX_TRACE") != nullptr);
+    if (!readBoneTransforms(block, rest, Cs, poseQ, &poseT, &poseTValid,
+                            &boneReadCall, &matrixTrace, &poseM, &bindPreM))
+        return MS::kSuccess;
 
     collectBoneInfo(block);
     const unsigned int nV = iter.count();
@@ -3920,6 +3962,7 @@ MStatus OptimizedSkinCluster::deformOCD(
         bindLocal[i] = toLocalPoint(frames[i].rest);
     }
 
+
     // station=0 折角的圆角窗口（肢体半径倍数，0 = 关闭）。
     MStatus filletStatus;
     const double creaseFillet =
@@ -3964,6 +4007,180 @@ MStatus OptimizedSkinCluster::deformOCD(
     }();
 
     // ================================================================
+
+    // ================================================================
+    // 多链 OCD（参考实现的 Lab.tick 语义）
+    //
+    // 每条链只处理自己有权重的顶点子集，最后按权重混合：
+    //     out = base + Σ(W_c · Δ_c) / max(1, ΣW_c)
+    //
+    // 用 OCD_CHAIN_MULTI=1 开启；默认关闭，保持已逐位验证的双骨路径。
+    // ================================================================
+    bool useMultiChain = false;
+    if (const char* multiEnv = std::getenv("OCD_CHAIN_MULTI")) {
+        if (std::atoi(multiEnv) != 0) useMultiChain = true;
+    }
+    if (!correctCenters && useMultiChain && nV > 0) {
+        // 顶点权重转成 EvalContext 需要的形状。
+        std::vector<std::vector<std::pair<int, double>>> vertexWeights(nV);
+        for (unsigned int v = 0; v < nV; ++v) {
+            vertexWeights[v].reserve(m_vtxCache.vertices[v].size());
+            for (const auto& kv : m_vtxCache.vertices[v])
+                vertexWeights[v].emplace_back(
+                    static_cast<int>(kv.first), static_cast<double>(kv.second));
+        }
+
+        // 每根骨的权重和，用于挑链尾。
+        const size_t boneCount = std::min(depths.size(),
+            std::min(rest.size(), m_boneInfo.boneParent.size()));
+        std::vector<double> boneWeight(boneCount, 0.0);
+        for (unsigned int v = 0; v < nV; ++v) {
+            for (const auto& kv : m_vtxCache.vertices[v]) {
+                const size_t b = kv.first;
+                if (b < boneCount) boneWeight[b] += static_cast<double>(kv.second);
+            }
+        }
+
+        // 候选链尾：有权重、且没有加权关节子骨。
+        std::vector<int> tails;
+        for (size_t bone = 0; bone < boneCount; ++bone) {
+            if (boneWeight[bone] <= 1e-6) continue;
+            bool hasWeightedChild = false;
+            for (size_t other = 0; other < boneCount; ++other) {
+                if (other == bone) continue;
+                if (boneWeight[other] <= 1e-6) continue;
+                if (m_boneInfo.boneParent[other] == static_cast<int>(bone)) {
+                    hasWeightedChild = true;
+                    break;
+                }
+            }
+            if (!hasWeightedChild) tails.push_back(static_cast<int>(bone));
+        }
+
+        // 为每个候选链尾回溯出有序骨路径（首 -> 尾）。
+        std::vector<ocd_chains::Chain> chains;
+        for (int tail : tails) {
+            std::vector<int> order;
+            int cursor = tail;
+            int guard = 0;
+            while (cursor >= 0 && guard++ < 64) {
+                order.push_back(cursor);
+                if (static_cast<size_t>(cursor) >= m_boneInfo.boneParent.size()) break;
+                if (cursor < static_cast<int>(m_boneInfo.boneParentSteps.size()) &&
+                    m_boneInfo.boneParentSteps[static_cast<size_t>(cursor)] > 1) break;
+                const int next = m_boneInfo.boneParent[static_cast<size_t>(cursor)];
+                if (next < 0 || static_cast<size_t>(next) >= boneCount) break;
+                if (boneWeight[static_cast<size_t>(next)] <= 1e-6) break;
+                cursor = next;
+            }
+            std::reverse(order.begin(), order.end());
+            if (order.size() < 3) continue;
+
+            ocd_chains::Chain chain = ocd_chains::buildChain(
+                order, pivots, bindWorld, vertexWeights, 1e-6);
+            if (!chain.usable()) continue;
+            for (size_t h = 0; h < chain.hinges.size(); ++h) {
+                if (!chain.hinges[h].usable) continue;
+                chain.hinges[h].radius = ocd_chains::estimateRadius(
+                    chain, static_cast<int>(h), bindWorld, vertexWeights);
+            }
+            chains.push_back(std::move(chain));
+        }
+
+        if (!chains.empty()) {
+            if (debug) {
+                char message[192];
+                snprintf(message, sizeof(message),
+                    "[OCD] multi-chain: %zu chains", chains.size());
+                MGlobal::displayInfo(message);
+                for (const auto& c : chains) {
+                    int internal = 0;
+                    for (size_t h = 1; h + 1 < c.hinges.size(); ++h)
+                        if (c.hinges[h].usable) ++internal;
+                    snprintf(message, sizeof(message),
+                        "[OCD]   %zu bones, %d hinges, %zu vertices, len %.2f",
+                        c.bones.size(), internal, c.vertices.size(), c.total);
+                    MGlobal::displayInfo(message);
+                }
+            }
+
+            // 基线：当前姿态的 DLB（整网格）。
+            std::vector<Vec3> baseline(nV, Vec3{0.0, 0.0, 0.0});
+            for (unsigned int index = 0; index < nV; ++index) {
+                WeightMap weights;
+                double sum = 0.0;
+                for (const auto& kv : m_vtxCache.vertices[index]) {
+                    weights[kv.first] = static_cast<double>(kv.second);
+                    sum += static_cast<double>(kv.second);
+                }
+                if (sum > 1e-9)
+                    for (auto& kv : weights) kv.second /= sum;
+                baseline[index] = dlb_vertex(bindWorld[index], weights, Cs);
+            }
+
+            std::vector<Vec3> pivotNow(rest.size(), Vec3{0.0, 0.0, 0.0});
+            std::vector<char> pivotKnown(rest.size(), 0);
+            for (size_t b = 0; b < rest.size(); ++b) {
+                if (b < poseT.size()) pivotNow[b] = poseT[b];
+                if (b < poseTValid.size()) pivotKnown[b] = poseTValid[b];
+            }
+
+            ocd_chains::EvalContext context;
+            context.rest = &rest;
+            context.pose = &Cs;
+            context.vertexWeights = &vertexWeights;
+            context.bindWorld = &bindWorld;
+            context.pivotNow = &pivotNow;
+            context.pivotKnown = &pivotKnown;
+            context.poseMatrix = &poseM;
+            context.bindPreMatrix = &bindPreM;
+            context.channelValues = hingeParams.values;
+            context.twistWeight = twistWeight;
+            context.avoidOverlap = avoidOverlap;
+            context.creaseFillet = filletWindow;
+            context.boneReadCall = boneReadCall;
+            context.trace = &matrixTrace;
+
+            std::vector<double> total(nV, 0.0);
+            std::vector<Vec3> target(nV, Vec3{0.0, 0.0, 0.0});
+            unsigned int correctedVertices = 0;
+            for (const auto& chain : chains) {
+                const ocd_chains::ChainResult result =
+                    ocd_chains::evaluateChain(chain, context);
+                for (size_t k = 0; k < chain.vertices.size(); ++k) {
+                    const unsigned int v = chain.vertices[k];
+                    if (v >= nV) continue;
+                    const double w = chain.weights[k];
+                    if (w <= 1e-9) continue;
+                    if (v3_len(result.correction[k]) > 1e-6) ++correctedVertices;
+                    total[v] += w;
+                    target[v] = v3_add(target[v],
+                        v3_scale(result.correction[k], w));
+                }
+            }
+            if (debug) {
+                char message[192];
+                snprintf(message, sizeof(message),
+                    "[OCD] multi-chain: %u vertices carry a non-zero correction",
+                    correctedVertices);
+                MGlobal::displayInfo(message);
+            }
+
+            // out = base + Σ(w·Δ) / max(1, total)
+            MMatrix worldInverse = worldMat.inverse();
+            for (unsigned int index = 0; index < nV; ++index) {
+                Vec3 posed = baseline[index];
+                if (total[index] > 1e-9) {
+                    const double divisor = std::max(total[index], 1.0);
+                    posed = v3_add(posed, v3_scale(target[index], 1.0 / divisor));
+                }
+                posed = applyEnvelope(bindWorld[index], posed, envelope);
+                points[index] = MPoint(posed.x, posed.y, posed.z) * worldInverse;
+            }
+            iter.setAllPositions(points);
+            return MS::kSuccess;
+        }
+    }
     // 多局部铰链求值（算法 3 的链路径）
     // ================================================================
     //

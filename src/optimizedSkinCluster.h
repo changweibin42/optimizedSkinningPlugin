@@ -12,6 +12,8 @@
 #include <maya/MPlug.h>
 #include <maya/MPlugArray.h>
 
+#include "ocd_matrix_trace.h"
+
 #include <memory>
 #include <vector>
 #include <utility>
@@ -235,7 +237,19 @@ private:
     bool readBoneTransforms(MDataBlock&,
         std::vector<mathcore::RigidTransform>& out_rest,
         std::vector<mathcore::RigidTransform>& out_pose,
-        std::vector<mathcore::Quat>& out_pose_qs);
+        std::vector<mathcore::Quat>& out_pose_qs,
+        // 可选：matrix[logicalIndex] 的平移（m[3][0..2]），即关节当前世界位置。
+        // 索引沿用 matrix[] 的 logical influence ID。
+        // 空槽用 out_pose_t_valid 区分，避免把「没有插头」误当成真实的 (0,0,0)。
+        std::vector<mathcore::Vec3>* out_pose_t = nullptr,
+        std::vector<char>* out_pose_t_valid = nullptr,
+        // 可选：[P3] 调用编号，供消费端 [P2] 关联同一组输入。
+        unsigned long long* out_call_id = nullptr,
+        // 可选：临时诊断（logicalId=18），见 ocd_matrix_trace.h
+        ocd_diagnostic::Trace* trace = nullptr,
+        // 可选：原始 4×4 矩阵（T = bindPreMatrix * matrix 直接求线性部分）
+        std::vector<MMatrix>* out_pose_mat = nullptr,
+        std::vector<MMatrix>* out_bind_pre_mat = nullptr);
 
     /// 读取骨骼完整 3×3 线性部分（含缩放/shear）。
     /// readBoneTransforms 返回的 RigidTransform 只保留旋转与平移，丢失缩放；

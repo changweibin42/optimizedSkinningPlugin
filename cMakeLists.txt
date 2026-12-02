@@ -27,6 +27,7 @@ set(SOURCE_FILES
     src/ocd_centers.cpp
     src/ocd_multi.cpp
     src/ocd_chain.cpp
+    src/ocd_chains.cpp
     src/optimizedSkinCluster.cpp
     src/optimizedSkinClusterCoR.cpp
     src/optimizedSkinClusterCmd.cpp
