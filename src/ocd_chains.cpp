@@ -1,4 +1,4 @@
-﻿#include "ocd_chains.h"
+#include "ocd_chains.h"
 
 #include "ocd_math.h"
 
@@ -50,6 +50,16 @@ void traceElbow(const std::string& line) {
 // [RECON]：世界重建所需的全部中间量。
 void traceRecon(const std::string& line) {
     const char* path = std::getenv("OCD_RECON_TRACE_FILE");
+    if (path == nullptr || path[0] == '\0') return;
+    static std::mutex fileMutex;
+    const std::lock_guard<std::mutex> lock(fileMutex);
+    std::ofstream file(path, std::ios::binary | std::ios::app);
+    file << line << '\n';
+}
+
+// [CH]：逐顶点 × 逐铰链的 pos / base_h / rigid / delta。
+void traceChain(const std::string& line) {
+    const char* path = std::getenv("OCD_CHAIN_TRACE_FILE");
     if (path == nullptr || path[0] == '\0') return;
     static std::mutex fileMutex;
     const std::lock_guard<std::mutex> lock(fileMutex);
@@ -676,6 +686,33 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
             result.correction[k] = v3_add(result.correction[k],
                                           v3_sub(pos, base));
 
+            // [CH] 逐顶点 × 逐铰链的完整量，供 Python 按链分组复算。
+            // base_h 是**该铰链自己的**基线，不能用 V 行的最终 base 代替。
+            if (std::getenv("OCD_CHAIN_TRACE_FILE") != nullptr) {
+                const Vec3 baseH = base;
+                const Vec3 deltaH = v3_sub(pos, base);
+                std::string cline = "[CH] ";
+                char chead[768];
+                snprintf(chead, sizeof(chead),
+                    "call=%llu v=%u chainHead=%d chainTail=%d nBones=%zu "
+                    "h=%zu W=%.17g downstream=%.17g "
+                    "pos=(%.17g,%.17g,%.17g) baseH=(%.17g,%.17g,%.17g) "
+                    "rigid0=(%.17g,%.17g,%.17g) rigid1=(%.17g,%.17g,%.17g) "
+                    "delta=(%.17g,%.17g,%.17g)",
+                    context.boneReadCall, chain.vertices[k],
+                    chain.bones.empty() ? -1 : chain.bones.front(),
+                    chain.bones.empty() ? -1 : chain.bones.back(),
+                    chain.bones.size(), h,
+                    chain.weights[k], hinge.downstream[k],
+                    pos.x, pos.y, pos.z,
+                    baseH.x, baseH.y, baseH.z,
+                    rigid0.x, rigid0.y, rigid0.z,
+                    rigid1.x, rigid1.y, rigid1.z,
+                    deltaH.x, deltaH.y, deltaH.z);
+                cline += chead;
+                traceChain(cline);
+            }
+
             // [RECON] 世界重建的完整中间量。放在 pos / delta 定稿之后、
             // 链权重累加之前，因此日志里的 pos 与 delta 都是最终解析值。
             if (std::getenv("OCD_RECON_TRACE_FILE") != nullptr &&
@@ -753,6 +790,27 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
                 vline += vbody;
                 traceVertex(vline);
             }
+        }
+    }
+
+    // [CW] 每条链对每个顶点的**链级**汇总：W_c 与 Σ(delta_h)。
+    // 即使该顶点在本链上没有铰链贡献（d_sum = 0），也必须记录，
+    // 否则调用方的 total = Σ W_c 无法从日志还原。
+    if (std::getenv("OCD_CHAIN_TRACE_FILE") != nullptr) {
+        for (size_t k = 0; k < n; ++k) {
+            const Vec3 dsum = result.correction[k];
+            std::string wline = "[CW] ";
+            char whead[512];
+            snprintf(whead, sizeof(whead),
+                "call=%llu v=%u chainHead=%d chainTail=%d nBones=%zu "
+                "W=%.17g dsum=(%.17g,%.17g,%.17g)",
+                context.boneReadCall, chain.vertices[k],
+                chain.bones.empty() ? -1 : chain.bones.front(),
+                chain.bones.empty() ? -1 : chain.bones.back(),
+                chain.bones.size(), chain.weights[k],
+                dsum.x, dsum.y, dsum.z);
+            wline += whead;
+            traceChain(wline);
         }
     }
     return result;

@@ -1,4 +1,4 @@
-﻿#include "optimizedSkinCluster.h"
+#include "optimizedSkinCluster.h"
 #include "algorithms.h"
 #include "cor_curve.h"
 #include "dlb_gpu.h"
@@ -4166,6 +4166,25 @@ MStatus OptimizedSkinCluster::deformOCD(
                 MGlobal::displayInfo(message);
             }
 
+            // [SUM]：合成前的累加量，带调用编号。
+            const bool traceV =
+                std::getenv("OCD_VERTEX_DETAIL") != nullptr;
+            if (traceV) {
+                char line[512];
+                for (unsigned int index = 0; index < nV; ++index) {
+                    if (total[index] <= 1e-9) continue;
+                    if (index != 2341 && index != 894) continue;
+                    snprintf(line, sizeof(line),
+                        "[SUM] call=%llu v=%u total=%.17g "
+                        "sumWeightedDelta=(%.17g,%.17g,%.17g) "
+                        "base=(%.17g,%.17g,%.17g)",
+                        boneReadCall, index, total[index],
+                        target[index].x, target[index].y, target[index].z,
+                        baseline[index].x, baseline[index].y, baseline[index].z);
+                    MGlobal::displayInfo(line);
+                }
+            }
+
             // out = base + Σ(w·Δ) / max(1, total)
             MMatrix worldInverse = worldMat.inverse();
             for (unsigned int index = 0; index < nV; ++index) {
@@ -4176,7 +4195,107 @@ MStatus OptimizedSkinCluster::deformOCD(
                 }
                 posed = applyEnvelope(bindWorld[index], posed, envelope);
                 points[index] = MPoint(posed.x, posed.y, posed.z) * worldInverse;
+                if (traceV && (index == 2341 || index == 894)) {
+                    char line[512];
+                    snprintf(line, sizeof(line),
+                        "[OUT] call=%llu v=%u outWorld=(%.17g,%.17g,%.17g) "
+                        "applied=(%.17g,%.17g,%.17g) object=(%.17g,%.17g,%.17g)",
+                        boneReadCall, index,
+                        posed.x, posed.y, posed.z,
+                        posed.x - baseline[index].x,
+                        posed.y - baseline[index].y,
+                        posed.z - baseline[index].z,
+                        points[index].x, points[index].y, points[index].z);
+                    MGlobal::displayInfo(line);
+                }
             }
+
+            // 全网格 dump：V/H/B 共用同一调用编号，供 Python 逐点复算。
+            if (const char* meshPath = std::getenv("OCD_MESH_DUMP")) {
+                std::FILE* fp = std::fopen(meshPath, "wb");
+                if (fp != nullptr) {
+                    std::fprintf(fp, "# vertices=%u chains=%zu call=%llu\n",
+                                 nV, chains.size(), boneReadCall);
+                    for (size_t ci = 0; ci < chains.size(); ++ci) {
+                        const auto& c = chains[ci];
+                        std::fprintf(fp, "# chain %zu bones=%zu vertices=%zu\n",
+                                     ci, c.bones.size(), c.vertices.size());
+                        for (size_t b = 0; b < c.bones.size(); ++b)
+                            std::fprintf(fp, "#   bone slot=%zu id=%d\n",
+                                         b, c.bones[b]);
+                        for (size_t h = 1; h + 1 < c.hinges.size(); ++h) {
+                            const auto& hg = c.hinges[h];
+                            if (!hg.usable) continue;
+                            std::fprintf(fp,
+                                "#   hinge slot=%zu parent=%d child=%d R=%.17g "
+                                "axis=(%.17g,%.17g,%.17g) "
+                                "y=(%.17g,%.17g,%.17g) z=(%.17g,%.17g,%.17g)\n",
+                                h, hg.parent, hg.child, hg.radius,
+                                hg.axis.x, hg.axis.y, hg.axis.z,
+                                hg.basisY.x, hg.basisY.y, hg.basisY.z,
+                                hg.basisZ.x, hg.basisZ.y, hg.basisZ.z);
+                        }
+                    }
+                    for (unsigned int index = 0; index < nV; ++index) {
+                        std::fprintf(fp,
+                            "V %llu %u %.17g %.17g %.17g "
+                            "%.17g %.17g %.17g %.17g %.17g %.17g %.17g\n",
+                            boneReadCall, index,
+                            bindWorld[index].x, bindWorld[index].y,
+                            bindWorld[index].z,
+                            baseline[index].x, baseline[index].y,
+                            baseline[index].z,
+                            total[index],
+                            points[index].x, points[index].y, points[index].z);
+                    }
+                    for (size_t ci = 0; ci < chains.size(); ++ci) {
+                        const auto& c = chains[ci];
+                        for (size_t k = 0; k < c.vertices.size(); ++k) {
+                            const unsigned int v = c.vertices[k];
+                            for (size_t h = 1; h + 1 < c.hinges.size(); ++h) {
+                                const auto& hg = c.hinges[h];
+                                if (!hg.usable ||
+                                    hg.localX.size() != c.vertices.size()) continue;
+                                std::fprintf(fp,
+                                    "H %llu %u %zu %zu %.17g %.17g %.17g %.17g "
+                                    "%d %.17g %.17g %.17g "
+                                    "%.17g %.17g %.17g %.17g %.17g %.17g %.17g\n",
+                                    boneReadCall, v, ci, h,
+                                    hg.localX[k], hg.localY[k], hg.localZ[k],
+                                    hg.downstream[k],
+                                    hg.positive[k] ? 1 : 0,
+                                    hg.bindDiffX[k], hg.bindDiffY[k],
+                                    hg.bindDiffZ[k],
+                                    c.weights[k],
+                                    hg.pivotBind.x, hg.pivotBind.y, hg.pivotBind.z,
+                                    hg.axis.x, hg.axis.y, hg.axis.z);
+                            }
+                        }
+                    }
+                    for (size_t b = 0;
+                         b < rest.size() && b < poseM.size() && b < bindPreM.size();
+                         ++b) {
+                        std::fprintf(fp,
+                            "B %zu %.17g %.17g %.17g %.17g %.17g %.17g "
+                            "%.17g %.17g %.17g "
+                            "%.17g %.17g %.17g %.17g %.17g %.17g "
+                            "%.17g %.17g %.17g "
+                            "%.17g %.17g %.17g\n",
+                            b,
+                            bindPreM[b][0][0], bindPreM[b][0][1], bindPreM[b][0][2],
+                            bindPreM[b][1][0], bindPreM[b][1][1], bindPreM[b][1][2],
+                            bindPreM[b][2][0], bindPreM[b][2][1], bindPreM[b][2][2],
+                            poseM[b][0][0], poseM[b][0][1], poseM[b][0][2],
+                            poseM[b][1][0], poseM[b][1][1], poseM[b][1][2],
+                            poseM[b][2][0], poseM[b][2][1], poseM[b][2][2],
+                            b < pivotNow.size() ? pivotNow[b].x : 0.0,
+                            b < pivotNow.size() ? pivotNow[b].y : 0.0,
+                            b < pivotNow.size() ? pivotNow[b].z : 0.0);
+                    }
+                    std::fclose(fp);
+                }
+            }
+
             iter.setAllPositions(points);
             return MS::kSuccess;
         }
