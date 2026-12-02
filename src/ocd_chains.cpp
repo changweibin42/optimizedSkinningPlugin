@@ -447,7 +447,7 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
             MGlobal::displayInfo(l2);
         }
 
-        // relative = F * C * inverse(P) * transpose(F)
+        // In column-vector convention, the relative transform is F * inverse(P) * C * transpose(F).
         ocd_math::Mat3 F;
         F.m[0] = hinge.axis.x;   F.m[1] = hinge.axis.y;   F.m[2] = hinge.axis.z;
         F.m[3] = hinge.basisY.x; F.m[4] = hinge.basisY.y; F.m[5] = hinge.basisY.z;
@@ -482,7 +482,7 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
             C = ocd_math::mat3_from_quat(skinLinear(hinge.child));
             P = ocd_math::mat3_from_quat(skinLinear(hinge.parent));
         }
-        const ocd_math::Mat3 rel = F * C * P.transposed() * F.transposed();
+        const ocd_math::Mat3 rel = F * P.transposed() * C * F.transposed();
         const Quat relQuat =
             mathcore::q_normalize(ocd_math::mat3_to_quat(rel.transposed()));
 
