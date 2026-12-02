@@ -482,9 +482,13 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
             C = ocd_math::mat3_from_quat(skinLinear(hinge.child));
             P = ocd_math::mat3_from_quat(skinLinear(hinge.parent));
         }
-        const ocd_math::Mat3 rel = F * P.transposed() * C * F.transposed();
+        ocd_math::Mat3 Pinv;
+        if (!P.inverse(Pinv)) continue;
+        const ocd_math::Mat3 rel = F * Pinv * C * F.transposed();
+        // 行向量表示的正交极因子用于角度分解，完整 P/C 仍用于位置求值。
+        const ocd_math::Mat3 rotRow = ocd_math::polar_rotation(rel.transposed());
         const Quat relQuat =
-            mathcore::q_normalize(ocd_math::mat3_to_quat(rel.transposed()));
+            mathcore::q_normalize(ocd_math::mat3_to_quat(rotRow));
 
 
         // 临时诊断（logicalId=18）：把链内核实际使用的 C 报给 Trace。
@@ -558,12 +562,13 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
             appendMat(line, P);
             line += " C=";
             appendMat(line, C);
+            line += " Pinv=";
+            appendMat(line, Pinv);
             line += " rel=";
             appendMat(line, rel);
-            // 归一化后的旋转矩阵（SVD 等价：这里用四元数转回）
-            const ocd_math::Mat3 rot = ocd_math::mat3_from_quat(relQuat);
+            // rot 是传给四元数转换的行向量旋转矩阵。
             line += " rot=";
-            appendMat(line, rot);
+            appendMat(line, rotRow);
             char tail[256];
             snprintf(tail, sizeof(tail),
                 " q=(%.17g,%.17g,%.17g,%.17g) bend=%.10f twist=%.10f dir=%.10f",

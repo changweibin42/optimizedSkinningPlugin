@@ -12,9 +12,9 @@ Optional [CH]/[CW] records are used only to compare results:
   baseline    : baseH = rigid0 + downstream (rigid1 - rigid0)
   mixing      : out = src + sum_c(W_c * dsum_c) / max(1, total)
 
-The mesh dump supplies reference vertex positions, the DLB baseline, and
-the expected output. Bone rotation blocks from the dump are checked
-against the Maya scene before evaluation.
+The mesh dump supplies reference vertex positions, the DLB baseline and
+the expected output. Full BM rows provide the exact bind-pre and pose
+matrices. Legacy dumps are checked against a replayed Maya pose.
 
 Run: mayapy tests/verify_py_endtoend_dual.py <mesh.log> <call>
      [--rotate JOINT.rotateX DEGREES ...] [--ch-log <ch.log>] [--require-double]
@@ -22,6 +22,8 @@ With --ch-log, compare independently evaluated hinge deltas and chain sums.
 --require-double requires a same-chain vertex with two nonzero hinge deltas.
 Use --trace-vertex VID [--trace-chain-tail ID] for detailed per-hinge logs.
 Use --weights-json to replace edited raw weight rows with a paired snapshot.
+Repeat --set-attr PLUG VALUE when replaying a legacy dump. Use
+--matrix-source dump to require full matrix snapshots, with no scene pose replay.
 """
 import argparse
 from collections import defaultdict
@@ -157,12 +159,31 @@ def load_weight_overrides(snapshot_path, mesh_path, skin, vertex_ids, influence_
     return overrides
 
 
+def parse_bm_row(line):
+    import numpy as np
+
+    fields = line.split()
+    if len(fields) != 35 or fields[0] != "BM":
+        raise ValueError("Expected BM, call, logical influence ID and 32 values")
+    call, bone_id = map(int, fields[1:3])
+    if call < 0 or bone_id < 0:
+        raise ValueError("BM call and influence ID must be nonnegative")
+    matrices = np.array([float(x) for x in fields[3:]], dtype=np.float64).reshape(2, 4, 4)
+    if not np.isfinite(matrices).all():
+        raise ValueError(f"Nonfinite BM matrix for call={call} bone={bone_id}")
+    return call, bone_id, matrices
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mesh_log")
     parser.add_argument("call", nargs="?", type=int)
     parser.add_argument("--rotate", action="append", nargs=2, metavar=("PLUG", "DEGREES"),
                         help="repeat for each joint; replaces the default ArmA pose")
+    parser.add_argument("--set-attr", action="append", nargs=2, metavar=("PLUG", "VALUE"),
+                        help="repeat for scale and shear channels used in the dump")
+    parser.add_argument("--matrix-source", choices=("auto", "dump", "scene"), default="auto",
+                        help="use BM rows when available, or replay a legacy dump")
     parser.add_argument("--ch-log")
     parser.add_argument("--weights-json", type=Path,
                         help="raw weight snapshot exported with this mesh dump")
@@ -177,6 +198,15 @@ def main():
         parser.error("--require-double requires --ch-log and two --rotate arguments")
     if not math.isfinite(args.atol) or args.atol <= 0:
         parser.error("--atol must be finite and positive")
+    attributes = []
+    for plug, raw in args.set_attr or ():
+        try:
+            value = float(raw)
+        except ValueError:
+            parser.error(f"--set-attr {plug} requires a numeric value")
+        if not math.isfinite(value):
+            parser.error(f"--set-attr {plug} requires a finite value")
+        attributes.append((plug, value))
     mesh_path, want_call = args.mesh_log, args.call
     rotations = args.rotate or [("L_ArmA_01_jnt.rotateZ", "60.0")]
     trace_vertices = set(args.trace_vertex or (894, 1646))
@@ -197,6 +227,8 @@ def main():
     # Chain structure and vertex corrections are rebuilt below.
     verts = {}
     bones = {}
+    matrix_rows = {}
+    matrix_calls = set()
     dump_call = None
     vertex_calls = set()
     for line in open(mesh_path, encoding="utf-8-sig"):
@@ -221,6 +253,17 @@ def main():
                 "point": np.array([float(p[10]), float(p[11]),
                                    float(p[12])]),
             }
+        elif line.startswith("BM "):
+            try:
+                call, bone_id, matrices = parse_bm_row(line)
+            except ValueError as error:
+                print(f"[E] Invalid BM row: {error}")
+                return 1
+            matrix_calls.add(call)
+            if bone_id in matrix_rows:
+                print(f"[E] duplicate BM row for bone {bone_id}")
+                return 1
+            matrix_rows[bone_id] = matrices
         elif line.startswith("B "):
             p = line.split()
             v = [float(x) for x in p[2:]]
@@ -229,17 +272,27 @@ def main():
                 "M": np.array(v[9:18]).reshape(3, 3),
             }
 
-    print("[E] dump call=%s vertices=%d bones=%d"
-          % (dump_call, len(verts), len(bones)))
+    print("[E] dump call=%s vertices=%d bones=%d fullMatrixBones=%d"
+          % (dump_call, len(verts), len(bones), len(matrix_rows)))
     if want_call is not None and dump_call != want_call:
         print("[E] dump belongs to call=%s, not %d" % (dump_call, want_call))
         return 1
     if not verts or vertex_calls != {dump_call}:
         print(f"[E] missing or mixed V records: header={dump_call} rows={vertex_calls}")
         return 1
+    if matrix_calls and matrix_calls != {dump_call}:
+        print(f"[E] BM records don't match mesh call={dump_call}: {matrix_calls}")
+        return 1
+    use_dump_matrices = args.matrix_source == "dump" or (
+        args.matrix_source == "auto" and bool(matrix_rows)
+    )
+    if use_dump_matrices and not matrix_rows:
+        print("[E] --matrix-source dump requires full BM records")
+        return 1
+    print(f"[E] matrix source={'dump BM' if use_dump_matrices else 'scene replay'}")
     cpp_trace = read_chain_trace(args.ch_log, dump_call) if args.ch_log else None
 
-    # ---------- open the scene and set the verified pose --------------
+    # ---------- open the scene for weights and hierarchy --------------
     CHAR = (r"D:\maya2024\scenes\ndj\character\phsm_rat_girl_c\01_skin"
             r"\phsm_rat_girl_c.rig.rigging.v011.ma")
     try:
@@ -249,17 +302,21 @@ def main():
     mc.loadPlugin("optimizedSkinningPlugin")
     mc.file(CHAR, open=True, force=True, loadReferenceDepth="none",
             ignoreVersion=True)
-    for j in mc.ls(type="joint"):
-        for a in ("rotateX", "rotateY", "rotateZ"):
-            try:
-                mc.setAttr("%s.%s" % (j, a), 0.0)
-            except Exception:                  # noqa: BLE001
-                pass
-    for plug, degrees in rotations:
-        mc.setAttr(plug, float(degrees))
-        print(f"[E] pose {plug}={mc.getAttr(plug):.17g}")
-    mc.setAttr("optimizedSkinCluster1.algorithmType", 3)
-    mc.refresh(force=True)
+    if not use_dump_matrices:
+        for j in mc.ls(type="joint"):
+            for a in ("rotateX", "rotateY", "rotateZ"):
+                try:
+                    mc.setAttr("%s.%s" % (j, a), 0.0)
+                except Exception:                  # noqa: BLE001
+                    pass
+        for plug, degrees in rotations:
+            mc.setAttr(plug, float(degrees))
+            print(f"[E] pose {plug}={mc.getAttr(plug):.17g}")
+        for plug, value in attributes:
+            mc.setAttr(plug, value)
+            print(f"[E] pose {plug}={mc.getAttr(plug):.17g}")
+        mc.setAttr("optimizedSkinCluster1.algorithmType", 3)
+        mc.refresh(force=True)
 
     # ---------- rebuild skin weights and bind pivots ------------------
     skin = "optimizedSkinCluster1"
@@ -400,19 +457,31 @@ def main():
             return 1
         print(f"[D] required hinges by (head,tail): {required_pair_by_chain}")
 
-    # The previous single-hinge pose left its pivot fixed. In a two-hinge
-    # pose, downstream pose pivots differ from their bind positions.
-    for bone_id in sorted({b for chain in chains for b in chain}):
-        pre = np.asarray(mc.getAttr(f"{skin}.bindPreMatrix[{bone_id}]")).reshape(4, 4)
-        posed = np.asarray(mc.getAttr(f"{skin}.matrix[{bone_id}]")).reshape(4, 4)
-        dumped = bones[bone_id]
-        error = max(float(np.abs(pre[:3, :3] - dumped["B"]).max()),
-                    float(np.abs(posed[:3, :3] - dumped["M"]).max()))
-        if error > args.atol or not math.isfinite(error):
-            print(f"[E] pose or bind matrix disagrees with call {dump_call}: bone={bone_id} max={error:.6e}")
-            return 1
-        dumped["bind_pivot"] = np.linalg.inv(pre)[3, :3]
-        dumped["pose_pivot"] = posed[3, :3]
+    # Bind origins and current pivots must come from the same matrix source.
+    chain_bones = {b for chain in chains for b in chain}
+    missing = chain_bones - (matrix_rows.keys() if use_dump_matrices else bones.keys())
+    if missing:
+        print(f"[E] missing matrix records for logical influence IDs {sorted(missing)}")
+        return 1
+    for bone_id in sorted(chain_bones):
+        if use_dump_matrices:
+            pre, posed = matrix_rows[bone_id]
+            bone = bones.setdefault(bone_id, {})
+            bone["linear"] = (pre @ posed)[:3, :3]
+        else:
+            pre = np.asarray(mc.getAttr(f"{skin}.bindPreMatrix[{bone_id}]")).reshape(4, 4)
+            posed = np.asarray(mc.getAttr(f"{skin}.matrix[{bone_id}]")).reshape(4, 4)
+            bone = bones[bone_id]
+            pre_error = float(np.abs(pre[:3, :3] - bone["B"]).max())
+            pose_error = float(np.abs(posed[:3, :3] - bone["M"]).max())
+            if (not all(map(math.isfinite, (pre_error, pose_error))) or
+                    max(pre_error, pose_error) > args.atol):
+                print(f"[E] matrix disagrees with call {dump_call}: bone={bone_id} "
+                      f"bindPreError={pre_error:.6e} poseError={pose_error:.6e}")
+                return 1
+            bone["linear"] = bone["B"] @ bone["M"]
+        bone["bind_pivot"] = np.linalg.inv(pre)[3, :3]
+        bone["pose_pivot"] = posed[3, :3]
 
     # ---------- build chain caches ------------------------------------
     CACHE = []
@@ -534,38 +603,42 @@ def main():
         ]
         for hg in ch["hinges"]:
             pb, cb = hg["parent"], hg["child"]
-            Tp = bones[pb]["B"] @ bones[pb]["M"]
-            Tc = bones[cb]["B"] @ bones[cb]["M"]
-            P = Tp[:3, :3]
-            C = Tc[:3, :3]
+            P = bones[pb]["linear"]
+            C = bones[cb]["linear"]
             try:
                 Pinv = np.linalg.inv(P)
             except np.linalg.LinAlgError:
                 continue
             F = hg["F"]
             rel = F @ C @ Pinv @ F.T
-            u, _, vt = np.linalg.svd(rel)
+            u, singular_values, vt = np.linalg.svd(rel)
             rot = u @ vt
-            # rel is built in row-vector convention (the accepted preview's
-            # form), which equals the transpose of the plugin's column-vector
-            # rel.  The plugin converts mat3_to_quat(rel.transposed()), so in
-            # row terms that is quat_from_matrix(rel_row) -- NOT rot.T, which
-            # flips the sign of dir.
+            # Use the row-space rotation for the accepted Euler-free
+            # decomposition. For rigid relative transforms, this is also
+            # the transpose of the C++ column-space relative matrix.
             q = quat_from_matrix(rot)
             bend, twist, direction = read_rotation(q, 0.0, 0.0)
             active = max(abs(bend), abs(twist)) >= 1e-8
             if args.trace_vertex and trace_rows:
-                rel_from_cpp_order = (F @ C.T @ P @ F.T).T
+                rel_from_old_order = (F @ C.T @ P @ F.T).T
+                rel_from_transpose_inverse = F @ C @ P.T @ F.T
                 parent_ortho_error = float(np.abs(P @ P.T - np.eye(3)).max())
-                order_error = float(np.abs(rel - rel_from_cpp_order).max())
+                order_error = float(np.abs(rel - rel_from_old_order).max())
+                inverse_error = float(np.abs(rel - rel_from_transpose_inverse).max())
+                projection_error = float(np.abs(rel - rot).max())
                 print(f"[RH] call={dump_call} chain={head}->{tail} h={hg['h']} "
                       f"parentId={pb} childId={cb} active={int(active)} "
                       f"parentOrthoError={parent_ortho_error:.17g} "
                       f"rowOrderError={order_error:.17g} "
+                      f"transposeInverseError={inverse_error:.17g} "
+                      f"rotationProjectionError={projection_error:.17g} "
+                      f"detP={np.linalg.det(P):.17g} detRel={np.linalg.det(rel):.17g} "
                       f"bend={bend:.17g} twist={twist:.17g} dir={direction:.17g}")
+                print("[RH]   relativeSingularValues=(%.17g,%.17g,%.17g)" % tuple(singular_values))
                 for name, matrix in (("P_row", P), ("C_row", C), ("F", F),
                                      ("rel_row", rel), ("rot_row", rot),
-                                     ("cpp_order_as_row", rel_from_cpp_order)):
+                                     ("transpose_inverse_as_row", rel_from_transpose_inverse),
+                                     ("old_cpp_order_as_row", rel_from_old_order)):
                     values = ",".join(format(x, ".17g") for x in matrix.flat)
                     print(f"[RH]   {name}=({values})")
                 print("[RH]   q=(%.17g,%.17g,%.17g,%.17g)" % q)

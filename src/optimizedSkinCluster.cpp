@@ -4292,6 +4292,20 @@ MStatus OptimizedSkinCluster::deformOCD(
                             b < pivotNow.size() ? pivotNow[b].y : 0.0,
                             b < pivotNow.size() ? pivotNow[b].z : 0.0);
                     }
+                    // BM：每个逻辑 influence 的完整 4×4 bindPre 与 pose 矩阵，
+                    // 带本次调用的编号。比较器据此独立算 T = bindPre * pose，
+                    // 无需重放场景姿态（父约束与设值顺序会让重放不一致）。
+                    for (size_t b = 0;
+                         b < poseM.size() && b < bindPreM.size(); ++b) {
+                        std::fprintf(fp, "BM %llu %zu", boneReadCall, b);
+                        for (unsigned int r = 0; r < 4; ++r)
+                            for (unsigned int c = 0; c < 4; ++c)
+                                std::fprintf(fp, " %.17g", bindPreM[b][r][c]);
+                        for (unsigned int r = 0; r < 4; ++r)
+                            for (unsigned int c = 0; c < 4; ++c)
+                                std::fprintf(fp, " %.17g", poseM[b][r][c]);
+                        std::fprintf(fp, "\n");
+                    }
                     std::fclose(fp);
                 }
             }
