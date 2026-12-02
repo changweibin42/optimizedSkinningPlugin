@@ -125,8 +125,9 @@ def main():
     print("[M] errors: max=%.3e  p99=%.3e  median=%.3e  zero(<1e-9)=%d/%d"
           % (errors.max(), np.percentile(errors, 99), np.median(errors),
              int((errors < 1e-9).sum()), len(errors)))
-    print("[M] %s" % ("PASS" if err < 1e-6 else "FAIL"))
-    return 0
+    passed = err < 1e-6
+    print("[M] %s" % ("PASS" if passed else "FAIL"))
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
