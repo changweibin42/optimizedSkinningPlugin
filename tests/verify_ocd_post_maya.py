@@ -1,4 +1,4 @@
-"""Run with Maya 2024 mayapy: tests/verify_ocd_post_maya.py path/to/plugin.mll."""
+"""Run with Maya 2024 mayapy: tests/verify_ocd_post_maya.py build/Release/ocdCorrective.mll."""
 
 import argparse
 from pathlib import Path
@@ -15,6 +15,16 @@ def check(plugin):
     cmds.file(new=True, force=True)
     cmds.currentUnit(angle="deg", linear="cm")
     cmds.loadPlugin(str(plugin), quiet=True)
+    probe = cmds.createNode(ocd_corrective.NODE, name="ocdBindArrayProbe")
+    payload = [i * 0.125 for i in range(14 + 3722 * 5)]
+    ocd_corrective._set_bind_samples(probe, payload)
+    selection = om.MSelectionList()
+    selection.add(probe)
+    plug = om.MFnDependencyNode(selection.getDependNode(0)).findPlug("bindSamples", False)
+    if list(om.MFnDoubleArrayData(plug.asMObject()).array()) != payload:
+        raise AssertionError("18,624-element bind array did not round-trip")
+    cmds.delete(probe)
+    print(f"[OCD POST] bind array {len(payload)} doubles PASS")
     cmds.select(clear=True)
     root = cmds.joint(name="fixtureRoot", position=(-6, 0, 0))
     hinge = cmds.joint(name="fixtureHinge", position=(0, 0, 0))

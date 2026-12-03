@@ -1,4 +1,4 @@
-"""Maya 2024. Load optimizedSkinningPlugin, select a mesh and a joint, then create()."""
+"""Maya 2024. Load ocdCorrective.mll, select a mesh and a joint, then create()."""
 
 import math
 
@@ -177,7 +177,7 @@ def create(child=None, radius=None):
     from maya import cmds
     from maya.api import OpenMaya as om
     if NODE not in (cmds.allNodeTypes() or []):
-        raise RuntimeError("请先加载此分支编译出的 optimizedSkinningPlugin.mll。")
+        raise RuntimeError("请先加载 ocdCorrective.mll。")
     shape, joints = _selection(child)
     sel = om.MSelectionList()
     sel.add(shape)
