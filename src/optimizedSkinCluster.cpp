@@ -4221,7 +4221,7 @@ MStatus OptimizedSkinCluster::deformOCD(
             if (const char* meshPath = std::getenv("OCD_MESH_DUMP")) {
                 std::FILE* fp = std::fopen(meshPath, "wb");
                 if (fp != nullptr) {
-                    std::fprintf(fp, "# vertices=%u chains=%zu call=%llu baseline=lbs rotation=maya\n",
+                    std::fprintf(fp, "# vertices=%u chains=%zu call=%llu baseline=lbs rotation=maya support=local\n",
                                  nV, chains.size(), boneReadCall);
                     for (size_t ci = 0; ci < chains.size(); ++ci) {
                         const auto& c = chains[ci];

@@ -231,6 +231,7 @@ def main():
     matrix_calls = set()
     dump_call = None
     preview_parity = False
+    local_support = False
     vertex_calls = set()
     for line in open(mesh_path, encoding="utf-8-sig"):
         if line.startswith("# vertices="):
@@ -242,6 +243,7 @@ def main():
                     return 1
                 dump_call = int(m.group(1))
                 preview_parity = "rotation=maya" in line.split()
+                local_support = "support=local" in line.split()
         elif line.startswith("V "):
             p = line.split()
             vertex_calls.add(int(p[1]))
@@ -595,11 +597,21 @@ def main():
             refvec = s_coord[:, None] * axis + ly[:, None] * y + lz[:, None] * z
             truevec = off
             diff = truevec - refvec
+            support = np.ones(len(ids))
+            if local_support:
+                def smoothstep(value):
+                    t = np.clip(value, 0.0, 1.0)
+                    return t*t*(3.0-2.0*t)
+                extent = np.minimum(np.where(s_coord < 0, lin, lout), HALF * radius)
+                local_weight = w[ids][:, order[h-1:h+2]].sum(axis=1)
+                support = (smoothstep((1.0 - np.abs(s_coord) / extent) / 0.4)
+                           * smoothstep(2.5 - np.sqrt(best_d) / radius)
+                           * smoothstep(local_weight / Wc))
 
             hinges.append({
                 "h": h, "parent": order[h - 1], "child": order[h],
                 "R": radius, "F": F, "L": L, "downstream": downstream,
-                "positive": s_coord >= 0.0, "diff": diff,
+                "positive": s_coord >= 0.0, "diff": diff, "support": support,
             })
 
         CACHE.append({"order": order, "ids": ids, "Wc": Wc, "hinges": hinges})
@@ -676,7 +688,7 @@ def main():
 
             R = hg["R"]
             L = hg["L"]
-            inside = np.abs(L[:, 0]) < HALF
+            inside = (np.abs(L[:, 0]) < HALF) & (hg["support"] > 0.0)
 
             shaped = np.zeros((len(ids), 3))
             if inside.any():
@@ -712,7 +724,9 @@ def main():
             analytic_pos = pos                     # keep the analytic candidate
             pos = np.where(inside[:, None], analytic_pos, rigid)
 
-            delta = pos - baseH
+            delta = (pos - baseH) * hg["support"][:, None]
+            if local_support:
+                pos = baseH + delta
             hinge_deltas.append((ch["order"][0], hg["h"], bend, twist,
                                  float(np.abs(delta).max())))
 

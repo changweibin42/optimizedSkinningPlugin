@@ -49,6 +49,7 @@ struct Hinge {
     std::vector<double> localY;      // L.y
     std::vector<double> localZ;      // L.z
     std::vector<double> downstream;  // sum(w[i:]) / W
+    std::vector<double> support;     // 绑定期单铰链影响范围，独立于整链权重
     std::vector<double> bindDiffX;   // (true - ref) 在 F 下的局部 x
     std::vector<double> bindDiffY;
     std::vector<double> bindDiffZ;
@@ -135,3 +136,4 @@ struct EvalContext {
 ChainResult evaluateChain(const Chain& chain, const EvalContext& context);
 
 } // namespace ocd_chains
+

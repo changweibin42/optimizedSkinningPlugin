@@ -305,12 +305,15 @@ Chain buildChain(const std::vector<int>& order, const std::vector<Vec3>& pivots,
         hinge.localY.assign(n, 0.0);
         hinge.localZ.assign(n, 0.0);
         hinge.downstream.assign(n, 0.0);
+        hinge.support.assign(n, 0.0);
         hinge.bindDiffX.assign(n, 0.0);
         hinge.bindDiffY.assign(n, 0.0);
         hinge.bindDiffZ.assign(n, 0.0);
         hinge.positive.assign(n, 0);
 
         const double hingeArc = chain.cumulative[h];
+        const double incomingLength = hingeArc - chain.cumulative[h - 1];
+        const double outgoingLength = chain.cumulative[h + 1] - hingeArc;
         for (size_t k = 0; k < n; ++k) {
             const Vec3 point = chain.bindPoints[k];
 
@@ -347,6 +350,22 @@ Chain buildChain(const std::vector<int>& order, const std::vector<Vec3>& pivots,
             const double W = chain.weights[k];
             hinge.downstream[k] = W > 1e-9
                 ? std::clamp(downstreamWeight / W, 0.0, 1.0) : 0.0;
+
+            // A chain can span several limbs. Only the neighboring segments
+            // and their skin weights support this hinge's correction.
+            const auto smooth = [](double x) {
+                const double t = std::clamp(x, 0.0, 1.0);
+                return t * t * (3.0 - 2.0 * t);
+            };
+            const double extent = std::min(s < 0.0 ? incomingLength : outgoingLength,
+                                           kHalf * radius);
+            const double along = std::abs(s) / extent;
+            const double radial = std::sqrt(bestDistance) / radius;
+            const auto& weights = vertexWeights[chain.vertices[k]];
+            const double localWeight = weightOn(weights, order[h - 1])
+                + weightOn(weights, order[h]) + weightOn(weights, order[h + 1]);
+            hinge.support[k] = smooth((1.0 - along) / 0.4)
+                * smooth(2.5 - radial) * smooth(localWeight / W);
 
             // true - ref：ref 用 L*R 经 F 转回绑定世界基
             const Vec3 trueVec = v3_sub(point, hinge.pivotBind);
@@ -648,14 +667,15 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
             const Vec3 diffLocal{
                 hinge.bindDiffX[k], hinge.bindDiffY[k], hinge.bindDiffZ[k]};
 
+            const double support = hinge.support[k];
             Vec3 pos = branchPoint;
             // 解析分支里的中间量也用于 [RECON]。
             Vec3 shapedDbg{0.0, 0.0, 0.0};
             Vec3 shapedBindDbg{0.0, 0.0, 0.0};
             Vec3 analyticDbg{0.0, 0.0, 0.0};
             Vec3 diffWorldDbg{0.0, 0.0, 0.0};
-            // 范围外仍需计算差量：用刚性分支点与基线的差。
-            const bool inside = std::abs(hinge.localX[k]) < kHalf;
+            // 局部支持外回到蒙皮基线，避免刚性分支差量传至远端。
+            const bool inside = support > 0.0 && std::abs(hinge.localX[k]) < kHalf;
             if (inside) {
                 const Vec3 local{hinge.localX[k], hinge.localY[k], hinge.localZ[k]};
                 const Vec3 shaped = elbow.point(local.x, local.y, local.z);
@@ -699,19 +719,20 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
                 diffWorldDbg = diffWorld;
                 pos = v3_add(analytic, diffWorld);
             }
-            result.correction[k] = v3_add(result.correction[k],
-                                          v3_sub(pos, base));
+            const Vec3 delta = v3_scale(v3_sub(pos, base), support);
+            if (support < 1.0) pos = v3_add(base, delta);
+            result.correction[k] = v3_add(result.correction[k], delta);
 
             // [CH] 逐顶点 × 逐铰链的完整量，供 Python 按链分组复算。
             // base_h 是**该铰链自己的**基线，不能用 V 行的最终 base 代替。
             if (std::getenv("OCD_CHAIN_TRACE_FILE") != nullptr) {
                 const Vec3 baseH = base;
-                const Vec3 deltaH = v3_sub(pos, base);
+                const Vec3 deltaH = delta;
                 std::string cline = "[CH] ";
                 char chead[768];
                 snprintf(chead, sizeof(chead),
                     "call=%llu v=%u chainHead=%d chainTail=%d nBones=%zu "
-                    "h=%zu W=%.17g downstream=%.17g "
+                    "h=%zu W=%.17g downstream=%.17g support=%.17g "
                     "pos=(%.17g,%.17g,%.17g) baseH=(%.17g,%.17g,%.17g) "
                     "rigid0=(%.17g,%.17g,%.17g) rigid1=(%.17g,%.17g,%.17g) "
                     "delta=(%.17g,%.17g,%.17g)",
@@ -719,7 +740,7 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
                     chain.bones.empty() ? -1 : chain.bones.front(),
                     chain.bones.empty() ? -1 : chain.bones.back(),
                     chain.bones.size(), h,
-                    chain.weights[k], hinge.downstream[k],
+                    chain.weights[k], hinge.downstream[k], support,
                     pos.x, pos.y, pos.z,
                     baseH.x, baseH.y, baseH.z,
                     rigid0.x, rigid0.y, rigid0.z,
@@ -807,8 +828,7 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
 
             // 临时诊断：逐顶点写出一份完整样本，供 Python 同帧复算。
             // 只输出解析区内的点（abs(L.x) < HALF），并带上有符号的 delta。
-            if (std::getenv("OCD_VERTEX_TRACE_FILE") != nullptr &&
-                std::abs(hinge.localX[k]) < kHalf) {
+            if (std::getenv("OCD_VERTEX_TRACE_FILE") != nullptr && inside) {
                 const Vec3 delta = v3_sub(pos, base);
                 std::string vline = "[VERT] call=";
                 char vhead[320];

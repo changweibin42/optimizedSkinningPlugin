@@ -79,7 +79,15 @@ def reference(points, weights, bend, twist, preview):
         base_h = rigid0 + downstream[:, None] * (rigid1 - rigid0)
         shaped = np.asarray(preview["Elbow"](*angles).mesh(local))
         pos = (shaped * RADIUS) @ parent + pivot
-        delta[h] = (downstream, base_h, pos, pos - base_h, angles)
+        def smoothstep(value):
+            t = np.clip(value, 0.0, 1.0)
+            return t*t*(3.0-2.0*t)
+        extent = min(6.0, preview["HALF"] * RADIUS)
+        local_weight = weights[:, h-1:h+2].sum(axis=1)
+        support = smoothstep((1.0 - np.abs(offset[:, 0]) / extent) / 0.4)
+        support *= smoothstep(local_weight)
+        applied = (pos - base_h) * support[:, None]
+        delta[h] = (downstream, base_h, base_h + applied, applied, angles)
     pivot_wrist = pivot_b + np.array([6.0, 0.0, 0.0]) @ arm_b
     baseline = np.zeros_like(points)
     for i, (rotation, pivot) in enumerate(zip(
@@ -160,8 +168,8 @@ def captured_mesh(path, points):
     lines = path.read_text(encoding="utf-8-sig").splitlines()
     header = fields(lines[0])
     call = int(header["call"])
-    require(header.get("baseline") == "lbs" and header.get("rotation") == "maya",
-            "Expected the preview-parity OCD path")
+    require(header.get("baseline") == "lbs" and header.get("rotation") == "maya"
+            and header.get("support") == "local", "Expected the local-support OCD path")
     require(int(header["chains"]) == 1 and int(header["vertices"]) == len(points),
             f"Unexpected mesh dump header: {lines[0]}")
     order = [int(fields(line)["id"]) for line in lines if line.startswith("#   bone slot=")]
@@ -239,6 +247,8 @@ def check_pose(cmds, om, output, directory, points, weights, preview, bend, twis
         check_close(f"h={h} downstream", [float(r["downstream"]) for r in rows], downstream)
         cpp_delta = np.array([vector(r, "delta") for r in rows])
         error = check_close(f"h={h} signed delta", cpp_delta, delta)
+        remote = np.abs(points[:, 0] - PIVOT_X[h]) >= 6.0
+        require(np.all(cpp_delta[remote] == 0.0), f"h={h} moved vertices past an adjacent pivot")
         contributors &= (np.abs(cpp_delta).max(axis=1) > NONZERO) & (downstream > 0) & (downstream < 1)
         dsum += delta
         print(f"[FIX] h={h} bend={angles[0]:.1f} twist={angles[1]:.1f} signed_delta_error={error:.3e}")
