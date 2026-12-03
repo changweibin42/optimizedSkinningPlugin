@@ -592,9 +592,11 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
         pose.bend = bend;
         pose.twist = twist;
         pose.direction = direction;
-        pose.avoidOverlap = false;                 // 默认避让关闭
-        pose.values = {};                          // 二级控件全零
-        pose.creaseFillet = 0.0;
+        pose.avoidOverlap = context.avoidOverlap;  // 旧版内侧避让
+        // 二级补偿通道来自节点属性，经 EvalContext 传入；此前这里恒为零，
+        // 导致 Maya 上的滑块值到不了多链 Elbow。
+        pose.values = context.channelValues;
+        pose.creaseFillet = context.creaseFillet;
         const ocd_hinge::Elbow elbow(pose);
 
         // 关节当前世界枢轴 o = poseT[childLogicalId]（即 .matrix[i] 的平移行）。
