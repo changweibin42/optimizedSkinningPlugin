@@ -11,6 +11,7 @@
 #include <string>
 
 #include <maya/MGlobal.h>
+#include <maya/MQuaternion.h>
 #include <maya/MTransformationMatrix.h>
 
 namespace ocd_chains {
