@@ -155,6 +155,18 @@ def _guide(node, joints, pivots, created):
     return curve
 
 
+def _set_bind_samples(node, values):
+    from maya.api import OpenMaya as om
+
+    selection = om.MSelectionList()
+    selection.add(node)
+    plug = om.MFnDependencyNode(selection.getDependNode(0)).findPlug("bindSamples", False)
+    # Maya's command parser can reject a long flattened doubleArray argument.
+    # Assign one typed data object so no individual values pass through setAttr.
+    array = om.MDoubleArray(values)
+    plug.setMObject(om.MFnDoubleArrayData().create(array))
+
+
 def create(child=None, radius=None):
     """Create one independent corrective deformer and its live skeletal guide.
 
@@ -198,7 +210,7 @@ def create(child=None, radius=None):
         bind.extend(v for vector in basis for v in (vector.x, vector.y, vector.z))
         for s, x, y, z, down in rows:
             bind.extend((s / radius, x / radius, y / radius, z / radius, down))
-        cmds.setAttr(node + ".bindSamples", len(bind), *bind, type="doubleArray")
+        _set_bind_samples(node, bind)
         curve = _guide(node, joints, pivots, created)
         cmds.makePaintable(NODE, "weights", attrType="multiFloat", shapeMode="deformer")
     except Exception:
