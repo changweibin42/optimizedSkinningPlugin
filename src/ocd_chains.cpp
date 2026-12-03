@@ -11,6 +11,7 @@
 #include <string>
 
 #include <maya/MGlobal.h>
+#include <maya/MTransformationMatrix.h>
 
 namespace ocd_chains {
 
@@ -487,8 +488,14 @@ ChainResult evaluateChain(const Chain& chain, const EvalContext& context) {
         const ocd_math::Mat3 rel = F * Pinv * C * F.transposed();
         // 行向量表示的正交极因子用于角度分解，完整 P/C 仍用于位置求值。
         const ocd_math::Mat3 rotRow = ocd_math::polar_rotation(rel.transposed());
-        const Quat relQuat =
-            mathcore::q_normalize(ocd_math::mat3_to_quat(rotRow));
+        // Curve.evaluate in the preview extracts the quaternion from this
+        // row-vector rotation with Maya's MTransformationMatrix.
+        MMatrix mayaRotation;
+        for (unsigned int r = 0; r < 3; ++r)
+            for (unsigned int c = 0; c < 3; ++c)
+                mayaRotation[r][c] = rotRow.m[r * 3 + c];
+        const MQuaternion q = MTransformationMatrix(mayaRotation).rotation();
+        const Quat relQuat = mathcore::q_normalize(Quat{q.x, q.y, q.z, q.w});
 
 
         // 临时诊断（logicalId=18）：把链内核实际使用的 C 报给 Trace。

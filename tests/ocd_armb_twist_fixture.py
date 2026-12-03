@@ -65,8 +65,8 @@ def reference(points, weights, bend, twist, preview):
     pivot_b = np.array([6.0, 0.0, 0.0]) @ arm_a
     delta = {}
     for h, angles, parent, child, pivot in (
-        (1, (-bend, 0.0, 0.0), np.eye(3), arm_a, np.zeros(3)),
-        (2, (0.0, -twist, 0.0), arm_a, arm_b, pivot_b),
+        (1, (bend, 0.0, 0.0), np.eye(3), arm_a, np.zeros(3)),
+        (2, (0.0, twist, 0.0), arm_a, arm_b, pivot_b),
     ):
         if not (angles[0] or angles[1]):
             continue
@@ -80,7 +80,15 @@ def reference(points, weights, bend, twist, preview):
         shaped = np.asarray(preview["Elbow"](*angles).mesh(local))
         pos = (shaped * RADIUS) @ parent + pivot
         delta[h] = (downstream, base_h, pos, pos - base_h, angles)
-    return delta
+    pivot_wrist = pivot_b + np.array([6.0, 0.0, 0.0]) @ arm_b
+    baseline = np.zeros_like(points)
+    for i, (rotation, pivot) in enumerate(zip(
+        (np.eye(3), arm_a, arm_b, arm_b),
+        (np.array([-6.0, 0.0, 0.0]), np.zeros(3), pivot_b, pivot_wrist),
+    )):
+        offset = points - np.array([PIVOT_X[i], 0.0, 0.0])
+        baseline += weights[:, i, None] * (offset @ rotation + pivot)
+    return baseline, delta
 
 
 def load_preview(path):
@@ -152,6 +160,8 @@ def captured_mesh(path, points):
     lines = path.read_text(encoding="utf-8-sig").splitlines()
     header = fields(lines[0])
     call = int(header["call"])
+    require(header.get("baseline") == "lbs" and header.get("rotation") == "maya",
+            "Expected the preview-parity OCD path")
     require(int(header["chains"]) == 1 and int(header["vertices"]) == len(points),
             f"Unexpected mesh dump header: {lines[0]}")
     order = [int(fields(line)["id"]) for line in lines if line.startswith("#   bone slot=")]
@@ -198,8 +208,9 @@ def check_pose(cmds, om, output, directory, points, weights, preview, bend, twis
     for path in paths.values():
         require(path.is_file() and path.stat().st_size > 0, f"No plugin trace: {path}")
 
-    call, dlb, final = captured_mesh(paths["OCD_MESH_DUMP"], points)
-    expected = reference(points, weights, bend, twist, preview)
+    call, captured_baseline, final = captured_mesh(paths["OCD_MESH_DUMP"], points)
+    baseline, expected = reference(points, weights, bend, twist, preview)
+    baseline_error = check_close("independent LBS baseline", captured_baseline, baseline)
     cpp = {}
     for row in read_records(paths["OCD_CHAIN_TRACE_FILE"], "[CH]", call):
         key = (int(row["v"]), int(row["h"]))
@@ -247,10 +258,11 @@ def check_pose(cmds, om, output, directory, points, weights, preview, bend, twis
     rows.sort(key=lambda r: int(r["v"]))
     check_close("chain weights", [float(r["W"]) for r in rows], np.ones(len(points)))
     chain_error = check_close("chain dsum", [vector(r, "dsum") for r in rows], dsum)
-    final_error = check_close("world output", final, dlb + dsum)
+    final_error = check_close("world output", final, baseline + dsum)
     readback_error = check_close("Maya mesh writeback", out_points, final, atol=MESH_ATOL)
     print(f"[FIX] {directory.name} PASS call={call} vertices={len(points)} "
-          f"dsum_error={chain_error:.3e} final_error={final_error:.3e} readback_error={readback_error:.3e}")
+          f"baseline_error={baseline_error:.3e} dsum_error={chain_error:.3e} "
+          f"final_error={final_error:.3e} readback_error={readback_error:.3e}")
 
 
 def main():
@@ -264,7 +276,7 @@ def main():
     args.outdir.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="armb-", dir=args.outdir.resolve()))
     print(f"[FIX] output={run}", flush=True)
-    os.environ["OCD_CHAIN_MULTI"] = "1"
+    os.environ.pop("OCD_CHAIN_MULTI", None)
     for key in TRACE_ENV:
         os.environ.pop(key, None)
 

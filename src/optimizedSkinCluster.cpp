@@ -1205,6 +1205,7 @@ bool OptimizedSkinCluster::readBoneTransforms(
     std::vector<mathcore::Vec3> poseT(maxIdx + 1);
     std::vector<mathcore::Quat> restQ(maxIdx + 1);
     std::vector<mathcore::Vec3> restT(maxIdx + 1);
+    if (out_pose_t_valid != nullptr) out_pose_t_valid->assign(maxIdx + 1, 0);
     // 原始 4×4（Maya 行向量约定）。链内核按笔记 §4 直接用
     // T = bindPreMatrix * matrix 求线性部分，避开四元数乘序歧义。
     std::vector<MMatrix> poseM(maxIdx + 1);
@@ -1228,6 +1229,7 @@ bool OptimizedSkinCluster::readBoneTransforms(
         poseQ[idx] = { q.x, q.y, q.z, q.w };
         poseT[idx] = { m[3][0], m[3][1], m[3][2] };
         poseM[idx] = m;
+        if (out_pose_t_valid != nullptr) (*out_pose_t_valid)[idx] = 1;
         if (trace != nullptr && trace->tracks(idx)) trace->recordPose(m, poseQ[idx]);
     }
 
@@ -1265,13 +1267,8 @@ bool OptimizedSkinCluster::readBoneTransforms(
     }
 
     // matrix[logicalIndex] 的平移：关节当前世界位置（笔记里的 o）。
-    // 用 idxList 标记真实存在的插头，空槽保持 invalid，避免与 (0,0,0) 混淆。
+    // 有效位只标记成功读取的姿态矩阵，空槽与真实的 (0,0,0) 区分。
     if (out_pose_t != nullptr) *out_pose_t = poseT;
-    if (out_pose_t_valid != nullptr) {
-        out_pose_t_valid->assign(maxIdx + 1, 0);
-        for (unsigned int idx : idxList)
-            if (idx <= maxIdx) (*out_pose_t_valid)[idx] = 1;
-    }
     if (out_pose_mat != nullptr) *out_pose_mat = poseM;
     if (out_bind_pre_mat != nullptr) *out_bind_pre_mat = bindPreM;
     return true;
@@ -4014,9 +4011,9 @@ MStatus OptimizedSkinCluster::deformOCD(
     // 每条链只处理自己有权重的顶点子集，最后按权重混合：
     //     out = base + Σ(W_c · Δ_c) / max(1, ΣW_c)
     //
-    // 用 OCD_CHAIN_MULTI=1 开启；默认关闭，保持已逐位验证的双骨路径。
+    // 算法 3 默认使用预览的多链路径；OCD_CHAIN_MULTI=0 可切回旧路径。
     // ================================================================
-    bool useMultiChain = false;
+    bool useMultiChain = true;
     if (const char* multiEnv = std::getenv("OCD_CHAIN_MULTI")) {
         if (std::atoi(multiEnv) != 0) useMultiChain = true;
     }
@@ -4104,18 +4101,28 @@ MStatus OptimizedSkinCluster::deformOCD(
                 }
             }
 
-            // 基线：当前姿态的 DLB（整网格）。
-            std::vector<Vec3> baseline(nV, Vec3{0.0, 0.0, 0.0});
+            // Python 演示在当前帧的 Maya 经典线性蒙皮上叠加 OCD。
+            std::vector<MMatrix> skinMatrices(poseM.size());
+            for (size_t bone = 0; bone < skinMatrices.size(); ++bone)
+                skinMatrices[bone] = bindPreM[bone] * poseM[bone];
+
+            std::vector<Vec3> baseline(nV);
             for (unsigned int index = 0; index < nV; ++index) {
-                WeightMap weights;
-                double sum = 0.0;
+                const Vec3& bind = bindWorld[index];
+                const MPoint point(bind.x, bind.y, bind.z);
+                Vec3 blended{0.0, 0.0, 0.0};
+                double weightSum = 0.0;
                 for (const auto& kv : m_vtxCache.vertices[index]) {
-                    weights[kv.first] = static_cast<double>(kv.second);
-                    sum += static_cast<double>(kv.second);
+                    const size_t bone = kv.first;
+                    if (bone >= skinMatrices.size() || !poseTValid[bone]) continue;
+                    const MPoint transformed = point * skinMatrices[bone];
+                    const double weight = kv.second;
+                    blended = v3_add(blended, v3_scale(
+                        Vec3{transformed.x, transformed.y, transformed.z}, weight));
+                    weightSum += weight;
                 }
-                if (sum > 1e-9)
-                    for (auto& kv : weights) kv.second /= sum;
-                baseline[index] = dlb_vertex(bindWorld[index], weights, Cs);
+                baseline[index] = weightSum > 1e-9
+                    ? v3_scale(blended, 1.0 / weightSum) : bind;
             }
 
             std::vector<Vec3> pivotNow(rest.size(), Vec3{0.0, 0.0, 0.0});
@@ -4214,7 +4221,7 @@ MStatus OptimizedSkinCluster::deformOCD(
             if (const char* meshPath = std::getenv("OCD_MESH_DUMP")) {
                 std::FILE* fp = std::fopen(meshPath, "wb");
                 if (fp != nullptr) {
-                    std::fprintf(fp, "# vertices=%u chains=%zu call=%llu\n",
+                    std::fprintf(fp, "# vertices=%u chains=%zu call=%llu baseline=lbs rotation=maya\n",
                                  nV, chains.size(), boneReadCall);
                     for (size_t ci = 0; ci < chains.size(); ++ci) {
                         const auto& c = chains[ci];
@@ -4297,6 +4304,7 @@ MStatus OptimizedSkinCluster::deformOCD(
                     // 无需重放场景姿态（父约束与设值顺序会让重放不一致）。
                     for (size_t b = 0;
                          b < poseM.size() && b < bindPreM.size(); ++b) {
+                        if (!poseTValid[b]) continue;
                         std::fprintf(fp, "BM %llu %zu", boneReadCall, b);
                         for (unsigned int r = 0; r < 4; ++r)
                             for (unsigned int c = 0; c < 4; ++c)

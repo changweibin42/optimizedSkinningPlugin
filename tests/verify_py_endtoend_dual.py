@@ -12,7 +12,7 @@ Optional [CH]/[CW] records are used only to compare results:
   baseline    : baseH = rigid0 + downstream (rigid1 - rigid0)
   mixing      : out = src + sum_c(W_c * dsum_c) / max(1, total)
 
-The mesh dump supplies reference vertex positions, the DLB baseline and
+The mesh dump supplies reference vertex positions, the skinning baseline and
 the expected output. Full BM rows provide the exact bind-pre and pose
 matrices. Legacy dumps are checked against a replayed Maya pose.
 
@@ -230,6 +230,7 @@ def main():
     matrix_rows = {}
     matrix_calls = set()
     dump_call = None
+    preview_parity = False
     vertex_calls = set()
     for line in open(mesh_path, encoding="utf-8-sig"):
         if line.startswith("# vertices="):
@@ -240,6 +241,7 @@ def main():
                     print("[E] Use a mesh dump containing a single call.")
                     return 1
                 dump_call = int(m.group(1))
+                preview_parity = "rotation=maya" in line.split()
         elif line.startswith("V "):
             p = line.split()
             vertex_calls.add(int(p[1]))
@@ -375,6 +377,28 @@ def main():
 
     print("[E] influences=%d weight rows=%d nonzero_cols=%d"
           % (ninf, nVerts, int((w.sum(axis=0) > 1e-6).sum())))
+
+    source = {v: verts[v]["base"] for v in verts}
+    if preview_parity:
+        if not use_dump_matrices:
+            print("[E] Preview-parity dumps require BM records for independent LBS.")
+            return 1
+        positions = np.array([verts[v]["bind"] for v in range(nVerts)])
+        homogeneous = np.column_stack((positions, np.ones(nVerts)))
+        blended = np.zeros_like(positions)
+        weight_sum = np.zeros(nVerts)
+        for b, (pre, posed) in matrix_rows.items():
+            if b < w.shape[1]:
+                blended += ((homogeneous @ (pre @ posed))[:, :3] * w[:, b, None])
+                weight_sum += w[:, b]
+        active = weight_sum > 1e-9
+        positions[active] = blended[active] / weight_sum[active, None]
+        recorded = np.array([source[v] for v in range(nVerts)])
+        base_error = float(np.abs(positions - recorded).max())
+        print(f"[E] independent LBS baseline max={base_error:.6e}")
+        if not math.isfinite(base_error) or base_error > args.atol:
+            return 1
+        source = positions
 
     # logical influence id -> joint path (strip the .worldMatrix[n] suffix)
     names_by_id = {}
@@ -613,10 +637,15 @@ def main():
             rel = F @ C @ Pinv @ F.T
             u, singular_values, vt = np.linalg.svd(rel)
             rot = u @ vt
-            # Use the row-space rotation for the accepted Euler-free
-            # decomposition. For rigid relative transforms, this is also
-            # the transpose of the C++ column-space relative matrix.
-            q = quat_from_matrix(rot)
+            if preview_parity:
+                maya_rotation = np.eye(4)
+                maya_rotation[:3, :3] = rot
+                quat = om.MTransformationMatrix(
+                    om.MMatrix(maya_rotation.ravel().tolist())
+                ).rotation(asQuaternion=True)
+                q = (quat.x, quat.y, quat.z, quat.w)
+            else:
+                q = quat_from_matrix(rot)
             bend, twist, direction = read_rotation(q, 0.0, 0.0)
             active = max(abs(bend), abs(twist)) >= 1e-8
             if args.trace_vertex and trace_rows:
@@ -740,7 +769,7 @@ def main():
     worst = None
     for v in vert_list:
         i = pos_of[v]
-        rec = verts[v]["base"] + acc[i] / max(1.0, total[i])
+        rec = source[v] + acc[i] / max(1.0, total[i])
         e = float(np.abs(rec - verts[v]["point"]).max())
         errs.append(e)
         if worst is None or e > worst[0]:
