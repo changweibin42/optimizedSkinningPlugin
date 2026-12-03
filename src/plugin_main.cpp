@@ -9,6 +9,7 @@
 #include "optimizedSkinClusterCoRViewer.h"
 #include "optimizedSkinClusterCoRViewerOverride.h"
 #include "node_ids.h"
+#include "ocd_post_deformer.h"
 
 MStatus initializePlugin(MObject obj) {
     MStatus status;
@@ -55,6 +56,18 @@ MStatus initializePlugin(MObject obj) {
         return status;
     }
 
+    status = plugin.registerNode("ocdCorrective", OcdPostDeformer::id,
+        OcdPostDeformer::creator, OcdPostDeformer::initialize, MPxNode::kDeformerNode);
+    if (!status) {
+        plugin.deregisterCommand("optimizedSkinClusterCoR");
+        MHWRender::MDrawRegistry::deregisterDrawOverrideCreator(
+            OptimizedSkinClusterCoRViewer::drawDbClassification,
+            OptimizedSkinClusterCoRViewer::drawRegistrantId);
+        plugin.deregisterNode(OptimizedSkinClusterCoRViewer::id);
+        plugin.deregisterNode(OptimizedSkinCluster::id);
+        return status;
+    }
+
     // ★ 注册 undo 回调
     registerCoRViewerUndoCallback();
 
@@ -70,6 +83,9 @@ MStatus initializePlugin(MObject obj) {
 MStatus uninitializePlugin(MObject obj) {
     MStatus status;
     MFnPlugin plugin(obj);
+
+    status = plugin.deregisterNode(OcdPostDeformer::id);
+    if (!status) return status;
 
     // ★ 反注册 undo 回调
     unregisterCoRViewerUndoCallback();

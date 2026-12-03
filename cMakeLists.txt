@@ -24,6 +24,7 @@ set(SOURCE_FILES
     src/dlb_gpu.cpp
     src/ocd_math.cpp
     src/ocd_hinge.cpp
+    src/ocd_post_deformer.cpp
     src/ocd_centers.cpp
     src/ocd_multi.cpp
     src/ocd_chain.cpp
